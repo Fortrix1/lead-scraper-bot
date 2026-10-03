@@ -19,3 +19,8 @@ venv/
 
 # Node (for the Vercel bot side, if this repo also holds that folder)
 node_modules/
+
+# Exported Chrome cookies (google.com session data)
+cookies/
+*.cookies.json
+discovery_cache.db
