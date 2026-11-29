@@ -57,11 +57,13 @@ def _session_help() -> str:
 
 def process_job(data):
     chat_id = str(data.get("chat_id", ""))
+    print(f"  [fb] job received, chat_id={chat_id!r}, query={data.get('query')!r}")
     out = BASE_DIR / "fb_results"
     out.mkdir(parents=True, exist_ok=True)
 
     state_file = BASE_DIR / "fb_state.json"
     if not state_file.exists():
+        print("  [fb] no fb_state.json on this machine — cannot run here")
         md.send_telegram(chat_id,
             "⚠️ No Facebook login session on this machine yet.\n\n" + _session_help())
         return
@@ -71,7 +73,8 @@ def process_job(data):
         status = asyncio.run(fb_scraper.verify_session_report())
     except Exception as e:
         status = "unknown"
-        print(f"  session pre-check failed to run: {e}")
+        print(f"  [fb] session pre-check failed to run: {e}")
+    print(f"  [fb] session pre-check: {status}")
 
     if status != "ok":
         if status == "checkpoint":
@@ -127,9 +130,21 @@ def process_job(data):
         "this drives a real browser on the daemon PC and visits each profile live. A few minutes...")
 
     before = set(glob.glob(str(out / "results_*.json")))
+    print(f"  [fb] launching: {' '.join(cmd)}")
+    proc = subprocess.Popen(cmd, cwd=str(BASE_DIR),
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, bufsize=1)
+    timed_out = False
     try:
-        subprocess.run(cmd, cwd=str(BASE_DIR), timeout=28 * 60)
+        scraper_out, _ = proc.communicate(timeout=28 * 60)
     except subprocess.TimeoutExpired:
+        timed_out = True
+        proc.kill()
+        scraper_out, _ = proc.communicate()
+    for line in (scraper_out or "").splitlines():
+        print("  [fb_scraper] " + line)
+    print(f"  [fb] scraper exited, rc={proc.returncode}, timed_out={timed_out}")
+    if timed_out:
         md.send_telegram(chat_id, "⏱️ Facebook job hit its time limit — sending whatever finished.")
 
     new_files = sorted(set(glob.glob(str(out / "results_*.json"))) - before,
@@ -138,8 +153,17 @@ def process_job(data):
         md.send_telegram(chat_id,
             "No results were produced — the search likely found 0 links "
             "(or the session was rejected mid-run). "
-            "Check the daemon console and fb_results/debug_search.png to see what Facebook served. "
+            "I'm sending you the screenshot the browser saw, plus the raw page, "
+            "so you can see exactly what Facebook served. "
             "If it shows a login/verification page, re-run: python fb_scraper.py login")
+        shot = out / "debug_search.png"
+        page = out / "debug_search.html"
+        if shot.exists():
+            md.send_telegram_document(chat_id, str(shot),
+                                      caption="What Facebook served the scraper (screenshot)")
+        if page.exists():
+            md.send_telegram_document(chat_id, str(page),
+                                      caption="Raw HTML of what Facebook served")
         return
     try:
         kept = json.loads(Path(new_files[-1]).read_text(encoding="utf-8"))
@@ -152,6 +176,7 @@ def process_job(data):
             "0 leads passed your filters. Loosen the country / age / activity filters and try again.")
         return
 
+    print(f"  [fb] {len(kept)} lead(s) kept — sending to {chat_id}")
     header = f"📘 Facebook results — {len(kept)} lead(s) ({ftype})"
     BATCH = 5
     for i in range(0, len(kept), BATCH):

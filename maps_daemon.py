@@ -146,14 +146,17 @@ def tg_call(method, payload, timeout=25):
 
 def send_telegram(chat_id, text):
     if not chat_id:
+        print("  telegram skipped: empty chat_id!")
         return
     text = str(text)
     for i in range(0, len(text), 3900):
-        tg_call("sendMessage", {
+        d = tg_call("sendMessage", {
             "chat_id": chat_id,
             "text": text[i:i + 3900],
             "disable_web_page_preview": True,
         })
+        ok = bool(d and d.get("ok"))
+        print("  telegram to chat " + str(chat_id) + ": " + ("OK" if ok else "FAILED " + str((d or {}).get("description"))))
         time.sleep(0.4)
 
 
@@ -174,6 +177,8 @@ def send_telegram_document(chat_id, path, caption=None):
         d = r.json()
         if not d.get("ok"):
             print(f"  sendDocument failed: {d.get('description')}")
+        else:
+            print(f"  telegram document to chat {data['chat_id']}: OK")
         return bool(d.get("ok"))
     except Exception as e:
         print(f"  sendDocument error: {e}")
@@ -719,6 +724,7 @@ def find_job(data):
     txt_path = exports_dir / f"find_{stamp}_{safe_campaign}.txt"
     txt_path.write_text(report, encoding="utf-8")
 
+    print(f"  find job done: {len(results)} lead(s), sending report to {chat_id}")
     send_telegram(chat_id, report[:3900])
     if len(report) > 3900:
         send_telegram_document(chat_id, txt_path,
@@ -831,6 +837,40 @@ def handle_job(data):
     jtype = str(data.get("type") or ("find" if data.get("city") else "")).lower()
     uid = str(data.get("user_id") or "")
     try:
+        if jtype == "fbscrape":
+            # FB logins live ONLY on the machine where `python fb_scraper.py
+            # login` was run - fb_state.json is gitignored and never reaches
+            # GitHub. Without that file on THIS machine the job must go back
+            # on the queue for the local PC daemon instead of being burned.
+            on_github = os.environ.get("GITHUB_ACTIONS") == "true"
+            has_state = (BASE_DIR / "fb_state.json").exists()
+            if on_github and not has_state:
+                now = int(time.time())
+                if not data.get("queued_at"):
+                    data["queued_at"] = now
+                chat = str(data.get("chat_id", ""))
+                if now - int(data.get("queued_at") or now) > 12 * 3600:
+                    send_telegram(chat,
+                        "⚠️ Your Facebook search expired: no machine with a "
+                        "Facebook login picked it up within 12 hours.\n\n"
+                        "On the PC where you ran `python fb_scraper.py login`, "
+                        "start the daemon (python maps_daemon.py), then send "
+                        "the search again from the bot.")
+                    print("  fb job EXPIRED: no fb_state.json on any runner for 12h")
+                    return
+                if not data.get("fb_deferred"):
+                    data["fb_deferred"] = True
+                    send_telegram(chat,
+                        "⏳ Your Facebook search is waiting for your PC - this "
+                        "cloud runner has no Facebook login, so I handed the "
+                        "job back to the queue.\n\n"
+                        "It starts automatically the moment the daemon runs on "
+                        "the PC where you did `python fb_scraper.py login`. If "
+                        "that PC is off, switch it on and run: python maps_daemon.py")
+                data.pop("resume_after", None)
+                redis("RPUSH", JOBS_KEY, json.dumps(data))
+                print("  fb job re-queued: no fb_state.json on this runner")
+                return
         if jtype == "discovery":
             import web_discovery
             web_discovery.process_job(data)
@@ -873,6 +913,7 @@ def main():
                 print(f"job {data.get('job_id')} ({data.get('type')}) starting")
                 try:
                     handle_job(data)
+                    print(f"job {data.get('job_id')} finished")
                 except Exception as e:
                     print(f"job crashed: {e}")
                     send_telegram(str(data.get("chat_id", "")),

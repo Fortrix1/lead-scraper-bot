@@ -99,9 +99,10 @@ jobs:
         continue-on-error: true
         run: |
           if [ -s fb_state.json ]; then
+            echo "fb_state.json present ($(wc -c < fb_state.json) bytes) — verifying on this runner"
             xvfb-run --auto-servernum python3 fb_scraper.py verify || true
           else
-            echo "no fb_state.json on this runner — skipping FB session check"
+            echo "no fb_state.json on this runner — fb jobs will be re-queued for the local PC daemon"
           fi
 
       - name: Run the daemon (single pass)
