@@ -91,20 +91,6 @@ jobs:
             echo "no FB_STATE_JSON secret — FB jobs stay queued for the local daemon"
           fi
 
-      # NEW: proves the FB session on THIS runner before any job burns 25 min.
-      # Informational only — never fails the run. Needs Xvfb (installed above)
-      # because the verifier now runs a real (headed) browser, which is the
-      # whole point: headless verification is what kept killing your session.
-      - name: Sanity-check the Facebook session (informational)
-        continue-on-error: true
-        run: |
-          if [ -s fb_state.json ]; then
-            echo "fb_state.json present ($(wc -c < fb_state.json) bytes) — verifying on this runner"
-            xvfb-run --auto-servernum python3 fb_scraper.py verify || true
-          else
-            echo "no fb_state.json on this runner — fb jobs will be re-queued for the local PC daemon"
-          fi
-
       # FAIL FAST: if SCRAPER_BOT_TOKEN still holds the OLD bot's token, the
       # run used to scrape happily for 20 minutes and then drop every result
       # with "FAILED Unauthorized". This step checks the token BEFORE any job
