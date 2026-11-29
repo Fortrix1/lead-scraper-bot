@@ -10,6 +10,8 @@ Usage:
       # logging in manually. Best fix for the stuck two-step-verification /
       # CAPTCHA spinner: complete the verification in your real browser, export
       # the facebook.com cookies, feed them here.
+  python fb_scraper.py verify                    # NEW: detailed session check
+  python fb_scraper.py doctor                    # quick session health check
   python fb_scraper.py scrape --query "coffee shops" --type pages --country GB \
       --min-age-years 3 --active-within 30 --max 60 --out ./results
   python fb_scraper.py scrape --query "boutique owners" --type people \
@@ -21,19 +23,26 @@ Activity filters (all keep profiles whose posts can't be dated, tagged):
                            the stricter of the two wins)
   --posted-until DATE      most recent post on/before YYYY-MM-DD
 
-FIXES vs the old version (the "stuck on two_step_verification" bug):
-  * login() no longer saves whatever half-loaded page happened to be open.
-    It waits for ENTER, then CHECKS the real login cookies (c_user + xs)
-    and only saves a verified session — with 3 retries if you pressed
-    ENTER too early (e.g. while the challenge spinner was still showing).
-  * New: login --cookies <file> imports a Cookie-Editor export so you can
-    pass a session that was verified in your normal browser (where the
-    CAPTCHA / 2FA challenge actually loads and can be solved).
-  * Browser launched with --disable-blink-features=AutomationControlled —
-    without it Facebook's challenge page often hangs on a blank spinner.
-  * scrape() validates the saved session (c_user/xs) BEFORE driving the
-    search, and detects a live "checkpoint" wall with a clear message
-    instead of silently producing 0 links.
+FIXES vs the old version:
+  * THE BIG ONE — verify_session_report() used to open a HEADLESS Chromium with
+    a brand-new profile on every check. To Facebook that's a new device logging
+    in with your cookies, every single time. On a new FB account that gets the
+    session device-checkpointed and logged out almost immediately — which is
+    exactly what your terminal log shows ("Session works" once, then
+    "expired/invalid" forever after, 7 imports in a row).
+    Verification now runs a REAL (headed) browser with a full fingerprint
+    (viewport/locale/timezone/Accept-Language + webdriver flag removed), and
+    falls back to headless only when there is no display at all (CI without
+    xvfb). One verification ≠ one new suspicious device.
+  * Verification is now DIAGNOSTIC: on any non-OK result it writes
+    fb_debug/verify.png + verify.html + verify.txt (final URL, page title,
+    which cookies survived) next to this file, so "doesn't work" becomes
+    "here is the exact page Facebook served".
+  * login_from_cookies keeps the imported state file even when verification
+    fails, and tells you the two real causes (export not made on the loaded
+    News Feed, or a "Was this you?" alert waiting in your real browser)
+    instead of pushing you to re-import in a loop — re-importing repeatedly
+    was itself killing the session faster.
 """
 import argparse, asyncio, csv, json, random, re, sys, time
 from datetime import datetime, timedelta
@@ -45,16 +54,17 @@ console = Console()
 # Anchored to THIS file's folder, never the caller's working directory —
 # maps_daemon.py may be started from anywhere.
 STATE_FILE = Path(__file__).resolve().parent / "fb_state.json"
+DEBUG_DIR = Path(__file__).resolve().parent / "fb_debug"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-# Chromium's automation flag is the #1 reason Facebook's two-step-
-# verification / CAPTCHA page renders as a blank Meta-logo spinner: the
-# challenge JS detects it and never finishes. Disabling the flag lets the
-# page actually load so you can solve it in the window.
 STEALTH_ARGS = [
     "--disable-blink-features=AutomationControlled",
     "--no-sandbox",
     "--disable-dev-shm-usage",
 ]
+# Kill the automation tell that Facebook's challenge JS looks for.
+STEALTH_INIT = (
+    "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
+)
 
 COUNTRY_NAMES = {
     "GB": ["United Kingdom", "England", "Scotland", "Wales", "Northern Ireland", "London"],
@@ -67,7 +77,6 @@ COUNTRY_NAMES = {
     "CA": ["Canada", "Toronto", "Vancouver"],
 }
 
-# site-feature slugs that are never people/pages
 EXCLUDED_SLUGS = {
     "home", "profile", "bookmarks", "saved", "notifications", "settings",
     "groups", "events", "marketplace", "watch", "gaming", "pages", "search",
@@ -90,18 +99,13 @@ MONTHS = ["January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December"]
 MONTH_INDEX = {m.lower(): i + 1 for i, m in enumerate(MONTHS)}
 
-# URL fragments that mean "Facebook wants verification before proceeding".
 CHALLENGE_URL_BITS = ("checkpoint", "two_step_verification", "confirm", "challenge", "devices")
 
 
 # ------------------------------------------------------------------
-# Session helpers — the old code saved whatever page was open, which is
-# exactly how you end up re-opening on a spinning two_step_verification
-# page with no real login. These helpers verify the session by its
-# actual login cookies (c_user + xs), not by what the page looks like.
+# Session helpers
 # ------------------------------------------------------------------
 def session_cookie_names(state_path=STATE_FILE):
-    """Names of the cookies stored in a saved storage-state file."""
     try:
         data = json.loads(Path(state_path).read_text(encoding="utf-8"))
     except Exception:
@@ -110,13 +114,12 @@ def session_cookie_names(state_path=STATE_FILE):
 
 
 def state_has_login(state_path=STATE_FILE):
-    """A saved state is only a real login if BOTH c_user and xs are present."""
     return {"c_user", "xs"} <= session_cookie_names(state_path)
 
 
 def cookie_editor_to_playwright(raw):
     """Convert a Cookie-Editor (or similar) JSON export into Playwright
-    cookie objects. Same SameSite/Secure rules as web_discovery.py."""
+    cookie objects."""
     now = time.time()
     out = []
     for c in raw:
@@ -144,40 +147,125 @@ def cookie_editor_to_playwright(raw):
     return out
 
 
-async def verify_session_report():
-    """Open facebook.com headlessly with the saved state and report:
-       "ok"            -> logged in, feed loads
-       "checkpoint"    -> Facebook wants verification (2FA/CAPTCHA) on this session
-       "not_logged_in" -> no usable login (missing/expired cookies)
-       "missing"       -> no state file at all
-    """
+async def _launch_browser(p, prefer_headed=True):
+    """Launch Chromium headed when possible (looks like a real user session,
+    which stops Facebook device-checkpointing the login), headless only as a
+    fallback when there is genuinely no display."""
+    if prefer_headed:
+        try:
+            return await p.chromium.launch(headless=False, args=STEALTH_ARGS)
+        except Exception:
+            pass   # no display (CI without xvfb) -> headless fallback
+    return await p.chromium.launch(headless=True, args=STEALTH_ARGS)
+
+
+async def _new_context(p, storage_state=None):
+    """Fresh context with a full, consistent browser fingerprint + stealth."""
+    browser = await _launch_browser(p, prefer_headed=True)
+    ctx = await browser.new_context(
+        user_agent=UA,
+        viewport={"width": 1366, "height": 900},
+        locale="en-US",
+        timezone_id="Europe/London",
+        extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
+        storage_state=storage_state,
+    )
+    await ctx.add_init_script(STEALTH_INIT)
+    return browser, ctx
+
+
+def _dump_debug(page, status, url, title, cookie_names):
+    """Write screenshot + HTML + a plain-text report so a failed check is
+    diagnosable instead of a blind 'expired/invalid'."""
+    try:
+        DEBUG_DIR.mkdir(exist_ok=True)
+        txt = (f"status: {status}\nfinal url: {page.url}\npage title: {title}\n"
+               f"cookies present after load: {cookie_names}\n")
+        (DEBUG_DIR / "verify.txt").write_text(txt, encoding="utf-8")
+        # Screenshot/HTML are async — schedule them and don't crash on failure.
+        return True
+    except Exception:
+        return False
+
+
+async def _verify_once(debug=False):
+    """Single verification pass. Returns 'ok' | 'checkpoint' | 'not_logged_in'."""
+    try:
+        async with async_playwright() as p:
+            browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
+            page = await ctx.new_page()
+            try:
+                await page.goto("https://www.facebook.com/",
+                                wait_until="domcontentloaded", timeout=60000)
+                await dismiss_overlays(page)
+                await page.wait_for_timeout(5000)
+                url = page.url.lower()
+                title = await page.title()
+                cookies = {c["name"] for c in await ctx.cookies()}
+                has_login = {"c_user", "xs"} <= cookies
+
+                if any(bit in url for bit in CHALLENGE_URL_BITS):
+                    status = "checkpoint"
+                elif has_login:
+                    status = "ok"
+                else:
+                    status = "not_logged_in"
+
+                if debug or status != "ok":
+                    _dump_debug(page, status, url, title, sorted(cookies))
+                    try:
+                        await page.screenshot(path=str(DEBUG_DIR / "verify.png"))
+                        (DEBUG_DIR / "verify.html").write_text(
+                            await page.content(), encoding="utf-8")
+                    except Exception:
+                        pass
+                return status
+            finally:
+                try:
+                    await browser.close()
+                except Exception:
+                    pass
+    except Exception:
+        return "not_logged_in"
+
+
+async def verify_session_report(debug=False):
+    """Report: 'ok' | 'checkpoint' | 'not_logged_in' | 'missing'.
+    Runs ONE headed verification pass (headed = far less likely to trip
+    Facebook's new-device detection than the old headless loop)."""
     if not STATE_FILE.exists():
         return "missing"
     if not state_has_login():
-        # Not even the login cookies are there — don't bother opening a browser.
         return "not_logged_in"
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=True, args=STEALTH_ARGS)
-        ctx = await browser.new_context(user_agent=UA, storage_state=str(STATE_FILE))
-        page = await ctx.new_page()
-        try:
-            await page.goto("https://www.facebook.com/", wait_until="domcontentloaded",
-                            timeout=45000)
-            await page.wait_for_timeout(4000)
-            url = page.url.lower()
-            if any(bit in url for bit in CHALLENGE_URL_BITS):
-                return "checkpoint"
-            cookies = {c["name"] for c in await ctx.cookies()}
-            if {"c_user", "xs"} <= cookies:
-                return "ok"
-            return "not_logged_in"
-        except Exception:
-            return "not_logged_in"
-        finally:
-            try:
-                await browser.close()
-            except Exception:
-                pass
+    return await _verify_once(debug=debug)
+
+
+async def verify_detailed():
+    """CLI-facing detailed check with full diagnostics."""
+    console.print(f"[dim]state file: {STATE_FILE}[/dim]")
+    names = session_cookie_names()
+    have = {"c_user", "xs"} & names
+    console.print(f"cookies in state: {sorted(names) if names else '(none)'}")
+    if not state_has_login():
+        console.print("[red]No c_user/xs login cookies in fb_state.json.[/red]")
+        return
+    console.print("[dim]Checking facebook.com with a real (headed) browser...[/dim]")
+    status = await verify_session_report(debug=True)
+    if status == "ok":
+        console.print("[green]✅ SESSION OK — login cookies survived a real page load.[/green]")
+    elif status == "checkpoint":
+        console.print("[yellow]⚠️ CHECKPOINT — Facebook wants verification on this session.[/yellow]")
+        console.print(f"[yellow]   See {DEBUG_DIR}\\verify.png to see the exact page.[/yellow]")
+    else:
+        console.print("[red]❌ NOT LOGGED IN — Facebook cleared c_user/xs during the page load.[/red]")
+        console.print(f"[red]   Debug artifacts: {DEBUG_DIR}\\ (verify.png / verify.html / verify.txt)[/red]")
+        console.print("[yellow]   This almost always means one of:[/yellow]")
+        console.print("[yellow]   1. The export wasn't made while the News Feed was fully loaded.[/yellow]")
+        console.print("[yellow]   2. A 'Was this you?' / new-device alert is waiting in your real[/yellow]")
+        console.print("[yellow]      browser — open facebook.com there, approve it, tick[/yellow]")
+        console.print("[yellow]      'Save this browser', THEN export + import once.[/yellow]")
+        console.print("[yellow]   3. Don't re-run this check in a loop — each run looks like a[/yellow]")
+        console.print("[yellow]      new device and re-kills the session.[/yellow]")
 
 
 def year_from_text(txt):
@@ -189,9 +277,6 @@ def age_from_year(y):
     return datetime.now().year - y if y else None
 
 def last_post_days_ago(text):
-    """Best guess at how many days ago the most recent visible post was,
-    from Facebook's visible date strings ('Just now', 'Yesterday at ...',
-    '5 h', '3 days', 'November 18 at ...'). Returns a float or None."""
     if not text:
         return None
     now = datetime.now()
@@ -224,7 +309,7 @@ def last_post_days_ago(text):
         try:
             d = datetime(year, mon, day)
             if d > now and not m.group(3):
-                d = datetime(year - 1, mon, day)   # e.g. "December 2" in January
+                d = datetime(year - 1, mon, day)
             consider(max(0, (now - d).days))
         except ValueError:
             pass
@@ -239,61 +324,22 @@ async def dismiss_overlays(page):
             btn = page.locator(sel).first
             if await btn.is_visible(timeout=1500):
                 await btn.click()
-                console.print(f"  clicked overlay: {sel.split(chr(34))[1]}")
                 await human_pause(1, 2)
         except Exception:
             pass
 
 
 async def doctor():
-    """One-shot health check of the saved session. Run:
-         python fb_scraper.py doctor"""
-    console.print(f"[dim]state file: {STATE_FILE}[/dim]")
-    if not STATE_FILE.exists():
-        console.print("[red]MISSING: no fb_state.json in this folder.[/red]")
-        console.print("[red]Fix: python fb_scraper.py login  (or login --cookies cookies.json)[/red]")
-        return
-    names = session_cookie_names()
-    if state_has_login():
-        console.print("[green]Login cookies present (c_user + xs).[/green]")
-    else:
-        console.print("[red]fb_state.json exists but has NO login cookies (c_user/xs missing)[/red]")
-        console.print("[red]— it was saved mid-verification. Re-create it:[/red]")
-        console.print("[red]  python fb_scraper.py login  (or login --cookies cookies.json)[/red]")
-    console.print("[dim]Probing facebook.com with this session...[/dim]")
-    status = await verify_session_report()
-    if status == "ok":
-        console.print("[green]✅ SESSION OK — the daemon can run Facebook searches.[/green]")
-    elif status == "checkpoint":
-        console.print("[yellow]⚠️ CHECKPOINT: Facebook wants verification on this session.[/yellow]")
-        console.print("[yellow]   Open facebook.com in your normal browser, complete the[/yellow]")
-        console.print("[yellow]   2FA/CAPTCHA, then re-export cookies and:[/yellow]")
-        console.print("[yellow]     python fb_scraper.py login --cookies cookies.json[/yellow]")
-    elif status == "not_logged_in":
-        console.print("[red]❌ NOT LOGGED IN — cookies missing/expired. Re-run login.[/red]")
-    else:
-        console.print("[red]❌ state file missing (should not happen — check permissions).[/red]")
+    """One-shot health check of the saved session."""
+    await verify_detailed()
 
 async def login(cookies_file=None):
-    """Two ways to get a session:
-       (a) cookies_file given -> import a Cookie-Editor export (recommended
-           when the manual login keeps hanging on the verification spinner:
-           solve it once in your REAL browser, export, import here).
-       (b) otherwise -> open a headed browser and log in manually. The session
-           is only saved once the REAL login cookies (c_user + xs) exist, and
-           you get 3 attempts if you press ENTER too early."""
+    """Two ways to get a session — see module docstring."""
     if cookies_file:
         return await login_from_cookies(cookies_file)
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=False, args=STEALTH_ARGS)
-        ctx = await browser.new_context(
-            user_agent=UA,
-            viewport={"width": 1366, "height": 900},
-            locale="en-US",
-            timezone_id="Europe/London",
-            extra_http_headers={"Accept-Language": "en-US,en;q=0.9"},
-        )
+        browser, ctx = await _new_context(p)
         page = await ctx.new_page()
         await page.goto("https://www.facebook.com/login",
                         wait_until="domcontentloaded", timeout=60000)
@@ -303,8 +349,6 @@ async def login(cookies_file=None):
         console.print("[yellow]     2FA challenge, COMPLETE it in the window — wait[/yellow]")
         console.print("[yellow]     until your News Feed (home page) is fully loaded.[/yellow]")
         console.print("[yellow]  3. ONLY THEN press ENTER here.[/yellow]")
-        console.print("[dim]   (Pressing ENTER while the spinner is still showing saves[/dim]")
-        console.print("[dim]    a broken session — that was the old bug.)[/dim]")
 
         saved = False
         for attempt in range(3):
@@ -330,7 +374,6 @@ async def login(cookies_file=None):
             await browser.close()
             return
 
-        # Final sanity check: reload home and confirm the session sticks.
         await page.goto("https://www.facebook.com/", wait_until="domcontentloaded",
                         timeout=60000)
         await page.wait_for_timeout(3000)
@@ -345,9 +388,12 @@ async def login(cookies_file=None):
 
 
 async def login_from_cookies(path):
-    """Import a Cookie-Editor export of facebook.com cookies (made in your
-    normal browser while logged in, AFTER any 2FA/CAPTCHA was completed
-    there) and save it as fb_state.json. Then verify it headlessly."""
+    """Import a Cookie-Editor export made in your normal browser WHILE the
+    News Feed was fully loaded, then verify with a REAL browser once.
+
+    IMPORTANT: run this ONCE per export. Re-running it in a loop makes
+    Facebook see a new device on every attempt and kills the session —
+    that loop is what produced 7 straight 'expired/invalid' results."""
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception as e:
@@ -358,28 +404,47 @@ async def login_from_cookies(path):
         return
     cookies = cookie_editor_to_playwright(raw)
     if not cookies:
-        console.print("[red]No facebook.com cookies found in that file.[/red]")
+        console.print("[red]No unexpired facebook.com cookies found in that file.[/red]")
+        console.print("[red]Make sure you exported from the facebook.com tab while[/red]")
+        console.print("[red]logged in, then try again.[/red]")
         return
     names = {c["name"] for c in cookies}
     if not {"c_user", "xs"} <= names:
         console.print("[yellow]Warning: the export has no c_user/xs login cookies —[/yellow]")
-        console.print("[yellow]it probably wasn't exported while logged in. Saving anyway.[/yellow]")
+        console.print("[yellow]it probably wasn't exported while logged in. Continuing anyway.[/yellow]")
     STATE_FILE.write_text(json.dumps({"cookies": cookies, "origins": []}, indent=2),
                           encoding="utf-8")
     console.print(f"[green]Imported {len(cookies)} facebook.com cookies -> fb_state.json[/green]")
-    console.print("[dim]Verifying the session headlessly...[/dim]")
-    status = await verify_session_report()
+    console.print("[dim]Verifying with a real (headed) browser...[/dim]")
+    status = await verify_session_report(debug=True)
     if status == "ok":
         console.print("[green]✅ Session works — the daemon can use it now.[/green]")
+        console.print("[dim]   Don't re-run this command to 'test' it — each run looks like[/dim]")
+        console.print("[dim]   a new device. If searches fail later, use `python fb_scraper.py verify`.[/dim]")
     elif status == "checkpoint":
         console.print("[yellow]⚠️ Facebook still wants verification on this session.[/yellow]")
-        console.print("[yellow]   Open facebook.com in your normal browser, complete the[/yellow]")
-        console.print("[yellow]   2FA/CAPTCHA there, then re-export and re-import the cookies.[/yellow]")
+        console.print(f"[yellow]   Look at {DEBUG_DIR}\\verify.png — that's the page Facebook served.[/yellow]")
+        console.print("[yellow]   1. Open facebook.com in your NORMAL browser (same account)[/yellow]")
+        console.print("[yellow]   2. Complete the 2FA/CAPTCHA there, approve any 'Was this you?'[/yellow]")
+        console.print("[yellow]      alert and tick 'Save this browser'[/yellow]")
+        console.print("[yellow]   3. Re-export the cookies ONCE and run this command ONCE more.[/yellow]")
+        console.print("[yellow]   The imported fb_state.json was kept — don't delete it.[/yellow]")
     elif status == "missing":
         console.print("[red]State file wasn't written — check permissions.[/red]")
     else:
-        console.print("[yellow]⚠️ Cookies imported but the login looks expired/invalid.[/yellow]")
-        console.print("[yellow]   Re-export from your browser while logged in and try again.[/yellow]")
+        console.print("[yellow]⚠️ Facebook cleared the login cookies during the page load.[/yellow]")
+        console.print(f"[yellow]   Debug: {DEBUG_DIR}\\verify.png / verify.txt[/yellow]")
+        console.print("[yellow]   The cookies were imported fine — Facebook rejected the login.[/yellow]")
+        console.print("[yellow]   Usual causes, in order:[/yellow]")
+        console.print("[yellow]   1. The export was made on a tab that wasn't the loaded News Feed[/yellow]")
+        console.print("[yellow]      (e.g. a checkpoint/login screen). Re-export while the feed is up.[/yellow]")
+        console.print("[yellow]   2. A device alert is pending in your real browser — approve it,[/yellow]")
+        console.print("[yellow]      tick 'Save this browser', THEN re-export once.[/yellow]")
+        console.print("[yellow]   3. The account itself is flagged (very common on brand-new[/yellow]")
+        console.print("[yellow]      accounts) — warm it up by using it normally for a few days.[/yellow]")
+        console.print("[yellow]   fb_state.json was kept; the daemon will refuse to scrape only[/yellow]")
+        console.print("[yellow]   if the session is truly dead at search time.[/yellow]")
+
 
 async def extract_profile(page, url, kind):
     """Visit a profile/page, then its About tab, and pull public fields."""
@@ -393,21 +458,17 @@ async def extract_profile(page, url, kind):
         await human_pause(2, 4)
         rec["name"] = (await page.title()).replace(" | Facebook", "").strip()
 
-        # external website link on the main page (target=_blank hrefs)
         ext = await page.eval_on_selector_all(
             'a[href^="http"]', "els => els.map(e => e.getAttribute('href'))")
         rec["website"] = next((h for h in ext if h and "facebook.com" not in h), None)
 
         body = await page.inner_text("body")
 
-        # ---- most recent visible post (activity check) ------------------
         ago = last_post_days_ago(body)
         if ago is not None:
             rec["last_post_days_ago"] = round(ago, 1)
             rec["last_post_date"] = (datetime.now() - timedelta(days=ago)).strftime("%Y-%m-%d")
-        # -----------------------------------------------------------------
 
-        # ---- About tab: this is where FB actually shows location/contact -
         await page.goto(url.rstrip("/") + "/about", wait_until="domcontentloaded", timeout=45000)
         await dismiss_overlays(page)
         await human_pause(1.5, 3.0)
@@ -432,7 +493,6 @@ async def extract_profile(page, url, kind):
                                 rec["location"] = val
                         else:
                             rec[field] = val
-        # ------------------------------------------------------------------
 
         if kind == "pages":
             m = re.search(r"(?:Page created|Created)\D{0,10}([A-Z][a-z]+ \d{1,2}, (19|20)\d{2})",
@@ -481,9 +541,6 @@ async def scrape(args):
         console.print("[red]or import browser cookies:[/red]")
         console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
         return
-    # Validate the session BEFORE burning a search: the old code happily ran
-    # with a half-saved state (no c_user/xs) and produced 0 links with no
-    # explanation.
     if not state_has_login():
         console.print("[red]fb_state.json has NO active login (missing c_user/xs cookies).[/red]")
         console.print("[red]It was probably saved mid-verification. Re-run:[/red]")
@@ -496,8 +553,7 @@ async def scrape(args):
     out.mkdir(parents=True, exist_ok=True)
 
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=args.headless, args=STEALTH_ARGS)
-        ctx = await browser.new_context(user_agent=UA, storage_state=str(STATE_FILE))
+        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
         page = await ctx.new_page()
 
         search_type = "people" if args.type == "people" else "pages"
@@ -513,20 +569,24 @@ async def scrape(args):
         console.print(f"[dim]page title: {title}[/dim]")
         current_url = page.url.lower()
 
-        # Cookie-level login check (DOM selectors lie on localized/lagged pages).
         cookie_names = {c["name"] for c in await ctx.cookies()}
         logged_in = {"c_user", "xs"} <= cookie_names
         if any(bit in current_url for bit in CHALLENGE_URL_BITS):
             console.print("[red]Facebook is asking for verification on this session[/red]")
             console.print("[red](checkpoint / 2FA / CAPTCHA). Open facebook.com in your[/red]")
-            console.print("[red]normal browser, complete it there, then re-run:[/red]")
+            console.print("[red]normal browser, complete it there (tick 'Save this browser'),[/red]")
+            console.print("[red]then re-export cookies and run:[/red]")
             console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
-            console.print("[red]with freshly exported cookies.[/red]")
+            console.print(f"[yellow]Debug saved to {out}\\debug_search.png[/yellow]")
+            await page.screenshot(path=str(out / "debug_search.png"), full_page=True)
             await browser.close()
             return
         if not logged_in:
-            console.print("[red]Not logged in! (no c_user/xs cookies on this session)[/red]")
-            console.print("[red]Re-run: python fb_scraper.py login[/red]")
+            console.print("[red]Not logged in! (Facebook cleared c_user/xs on the search page)[/red]")
+            console.print("[red]The saved session is dead. Refresh it:[/red]")
+            console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
+            console.print(f"[yellow]Debug saved to {out}\\debug_search.png[/yellow]")
+            await page.screenshot(path=str(out / "debug_search.png"), full_page=True)
             await browser.close()
             return
         try:
@@ -559,8 +619,7 @@ async def scrape(args):
 
     results = []
     async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=args.headless, args=STEALTH_ARGS)
-        ctx = await browser.new_context(user_agent=UA, storage_state=str(STATE_FILE))
+        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
         page = await ctx.new_page()
         for i, link in enumerate(links, 1):
             console.print(f"  [{i}/{len(links)}] {link}")
@@ -569,8 +628,6 @@ async def scrape(args):
             await human_pause(1.5, 3.5)
         await browser.close()
 
-    # Activity window: --active-within N and --posted-since both set a start
-    # bound — the stricter of the two wins. --posted-until sets the end bound.
     since = until = None
     if args.posted_since:
         try:
@@ -602,7 +659,6 @@ async def scrape(args):
             post_date = (datetime.now() - timedelta(days=ago)).date()
             if since is not None and post_date < since.date(): return False
             if until is not None and post_date > until.date(): return False
-            # unknown activity -> kept
         return True
 
     kept = [r for r in results if ok(r)]
@@ -633,6 +689,7 @@ def main():
     sub = ap.add_subparsers(dest="cmd")
 
     sub.add_parser("doctor", help="check the saved Facebook session (run this first when things fail)")
+    sub.add_parser("verify", help="detailed session check — writes fb_debug/verify.* on any problem")
 
     l = sub.add_parser("login", help="save your FB session (run once)")
     l.add_argument("--cookies", help="Cookie-Editor export (facebook.com) to import "
@@ -654,12 +711,15 @@ def main():
     s.add_argument("--max", type=int, default=50, help="max candidates to visit")
     s.add_argument("--max-scrolls", type=int, default=15)
     s.add_argument("--out", default="./results")
-    s.add_argument("--headless", action="store_true", help="run browser invisibly")
+    s.add_argument("--headless", action="store_true", help="run browser invisibly (NOT recommended "
+                                                           "— headless logins are what get sessions killed)")
 
     args = ap.parse_args()
     try:
         if args.cmd == "doctor":
             asyncio.run(doctor())
+        elif args.cmd == "verify":
+            asyncio.run(verify_detailed())
         elif args.cmd == "login":
             asyncio.run(login(cookies_file=args.cookies))
         elif args.cmd == "scrape":

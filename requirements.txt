@@ -1,0 +1,9 @@
+# Runtime dependencies for the daemon stack:
+#   maps_daemon.py, web_discovery.py, certstream_watcher.py, fb_scraper.py
+# GitHub Actions installs from THIS file on every run — do not delete it.
+# If maps_daemon.py imports anything not listed here, add it below.
+requests>=2.31
+playwright>=1.40
+rich>=13
+certstream>=1.11
+websocket-client>=1.7
