@@ -42,7 +42,9 @@ from playwright.async_api import async_playwright
 from rich.console import Console
 
 console = Console()
-STATE_FILE = Path("fb_state.json")
+# Anchored to THIS file's folder, never the caller's working directory —
+# maps_daemon.py may be started from anywhere.
+STATE_FILE = Path(__file__).resolve().parent / "fb_state.json"
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
 # Chromium's automation flag is the #1 reason Facebook's two-step-
 # verification / CAPTCHA page renders as a blank Meta-logo spinner: the
@@ -241,6 +243,36 @@ async def dismiss_overlays(page):
                 await human_pause(1, 2)
         except Exception:
             pass
+
+
+async def doctor():
+    """One-shot health check of the saved session. Run:
+         python fb_scraper.py doctor"""
+    console.print(f"[dim]state file: {STATE_FILE}[/dim]")
+    if not STATE_FILE.exists():
+        console.print("[red]MISSING: no fb_state.json in this folder.[/red]")
+        console.print("[red]Fix: python fb_scraper.py login  (or login --cookies cookies.json)[/red]")
+        return
+    names = session_cookie_names()
+    if state_has_login():
+        console.print("[green]Login cookies present (c_user + xs).[/green]")
+    else:
+        console.print("[red]fb_state.json exists but has NO login cookies (c_user/xs missing)[/red]")
+        console.print("[red]— it was saved mid-verification. Re-create it:[/red]")
+        console.print("[red]  python fb_scraper.py login  (or login --cookies cookies.json)[/red]")
+    console.print("[dim]Probing facebook.com with this session...[/dim]")
+    status = await verify_session_report()
+    if status == "ok":
+        console.print("[green]✅ SESSION OK — the daemon can run Facebook searches.[/green]")
+    elif status == "checkpoint":
+        console.print("[yellow]⚠️ CHECKPOINT: Facebook wants verification on this session.[/yellow]")
+        console.print("[yellow]   Open facebook.com in your normal browser, complete the[/yellow]")
+        console.print("[yellow]   2FA/CAPTCHA, then re-export cookies and:[/yellow]")
+        console.print("[yellow]     python fb_scraper.py login --cookies cookies.json[/yellow]")
+    elif status == "not_logged_in":
+        console.print("[red]❌ NOT LOGGED IN — cookies missing/expired. Re-run login.[/red]")
+    else:
+        console.print("[red]❌ state file missing (should not happen — check permissions).[/red]")
 
 async def login(cookies_file=None):
     """Two ways to get a session:
@@ -600,6 +632,8 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd")
 
+    sub.add_parser("doctor", help="check the saved Facebook session (run this first when things fail)")
+
     l = sub.add_parser("login", help="save your FB session (run once)")
     l.add_argument("--cookies", help="Cookie-Editor export (facebook.com) to import "
                                      "instead of logging in manually — use this when the "
@@ -624,7 +658,9 @@ def main():
 
     args = ap.parse_args()
     try:
-        if args.cmd == "login":
+        if args.cmd == "doctor":
+            asyncio.run(doctor())
+        elif args.cmd == "login":
             asyncio.run(login(cookies_file=args.cookies))
         elif args.cmd == "scrape":
             asyncio.run(scrape(args))
