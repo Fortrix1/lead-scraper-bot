@@ -1,0 +1,893 @@
+#!/usr/bin/env python3
+'''
+maps_daemon.py — the job daemon (rebuilt 2026-11-29).
+
+GitHub Actions (or your PC) runs ONE pass per invocation:
+  1. pops ONE job from the Redis `jobs:find` queue and runs it
+       type "find"      -> local business scraping on Google Maps
+       type "discovery" -> web_discovery.process_job (company contacts)
+       type "fbscrape"  -> fb_scraper_job.process_job (Facebook people/pages)
+  2. if the queue was empty, runs ONE /fresh tick (new-store watcher)
+  3. clears the user's `inflight:{user_id}` marker when the job ends
+
+Everything stateful lives in Redis; nothing persists on the runner.
+
+Other modules import helpers from here:
+  web_discovery.py     -> md.redis, redis_get, send_telegram, send_telegram_document
+  fb_scraper_job.py    -> same, plus asyncio.run(fb_scraper.verify_session_report())
+  certstream_watcher.py-> make_session, store_first_cert, quick_store_check,
+                          is_provably_old, STORE_DOMAIN_RE, CRTSH_INFRA_LABELS,
+                          redis_get, redis_sadd, redis_sismember, send_telegram
+
+Env:
+  UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN   (required)
+  SCRAPER_BOT_TOKEN                                   (required)
+  CRTSH_RELAY_URL          optional crt.sh relay      (default https://crt.sh/json)
+  RUN_MODE                 once (default, GitHub) | loop (local PC)
+  GM_COOKIES_PATH          default ./gm_cookies.json  (Cookie-Editor export)
+'''
+
+import html as htmlmod
+import json
+import os
+import random
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote_plus, urlparse
+
+import requests
+
+BASE_DIR = Path(__file__).resolve().parent
+
+REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+BOT_TOKEN = os.environ.get("SCRAPER_BOT_TOKEN", "")
+CRTSH_BASE = os.environ.get("CRTSH_RELAY_URL", "https://crt.sh/json").rstrip("/")
+RUN_MODE = os.environ.get("RUN_MODE", "once").lower()
+GM_COOKIES_PATH = os.environ.get("GM_COOKIES_PATH", str(BASE_DIR / "gm_cookies.json"))
+LOOP_SECONDS = int(os.environ.get("DAEMON_LOOP_SECONDS", "120"))
+MAX_JOB_SECONDS = int(os.environ.get("DAEMON_MAX_JOB_SECONDS", str(23 * 60)))
+
+JOBS_KEY = "jobs:find"
+FRESH_CONFIG_KEY = "fresh:config"
+FRESH_PROCESSED_KEY = "fresh:processed"
+FRESH_SWEEP_KEY = "fresh:sweep"          # {"i": n} — which a-z0-9 crt.sh slice next
+FRESH_AGE_CHECKS_PER_RUN = int(os.environ.get("FRESH_AGE_CHECKS_PER_RUN", "20"))
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36")
+
+# Matches a single-label myshopify store host. certstream_watcher strips
+# leading "*." and "." before matching, so anchor at the start.
+STORE_DOMAIN_RE = re.compile(r"^([a-z0-9][a-z0-9\-]{1,60})\.myshopify\.com$")
+CRTSH_INFRA_LABELS = {
+    "www", "shop", "shops", "store", "stores", "checkout", "cdn", "api",
+    "mail", "email", "blog", "help", "support", "admin", "app", "apps",
+    "dev", "staging", "test", "m", "mobile", "news", "status",
+}
+
+EMAIL_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
+EMAIL_BAD = ("sentry", "example", "wixpress", "schema.org", "yourdomain",
+             "domain.com", "email.com", "@2x", "@3x", ".png", ".jpg",
+             ".jpeg", ".gif", ".webp", ".svg", ".css", ".js", "godaddy",
+             "w3.org", "gstatic", "googleapis", "cloudflare")
+PASSWORD_HINTS = re.compile(
+    r"shopify-section-password|enter\s+(?:using\s+)?password|opening soon|"
+    r"will be back soon|store is currently password|this shop is password", re.I)
+
+
+# ------------------------------------------------------------------
+# Redis (Upstash REST)
+# ------------------------------------------------------------------
+
+def redis(*args):
+    if not REDIS_URL or not REDIS_TOKEN:
+        return None
+    payload = [str(a) for a in args]
+    headers = {"Authorization": f"Bearer {REDIS_TOKEN}"}
+    for attempt in range(3):
+        try:
+            r = requests.post(REDIS_URL, headers=headers, json=payload, timeout=15)
+            d = r.json()
+            err = d.get("error")
+            if err:
+                print(f"  redis error on {payload[0]}: {err}")
+                return None
+            return d.get("result")
+        except Exception as e:
+            if attempt == 2:
+                print(f"  redis unreachable: {e}")
+                return None
+            time.sleep(1.5 * (attempt + 1))
+
+
+def redis_get(key):
+    return redis("GET", key)
+
+
+def redis_set(key, value, *extra):
+    return redis("SET", key, value, *extra)
+
+
+def redis_sadd(key, *members):
+    if not members:
+        return None
+    return redis("SADD", key, *members)
+
+
+def redis_sismember(key, member):
+    return bool(redis("SISMEMBER", key, member))
+
+
+def redis_del(*keys):
+    if not keys:
+        return None
+    return redis("DEL", *keys)
+
+
+# ------------------------------------------------------------------
+# Telegram
+# ------------------------------------------------------------------
+
+def tg_call(method, payload, timeout=25):
+    if not BOT_TOKEN:
+        return None
+    try:
+        r = requests.post(f"https://api.telegram.org/bot{BOT_TOKEN}/{method}",
+                          json=payload, timeout=timeout)
+        return r.json()
+    except Exception as e:
+        print(f"  telegram {method} failed: {e}")
+        return None
+
+
+def send_telegram(chat_id, text):
+    if not chat_id:
+        return
+    text = str(text)
+    for i in range(0, len(text), 3900):
+        tg_call("sendMessage", {
+            "chat_id": chat_id,
+            "text": text[i:i + 3900],
+            "disable_web_page_preview": True,
+        })
+        time.sleep(0.4)
+
+
+def send_telegram_document(chat_id, path, caption=None):
+    if not chat_id or not BOT_TOKEN:
+        return False
+    path = str(path)
+    if not os.path.exists(path):
+        return False
+    try:
+        with open(path, "rb") as f:
+            data = {"chat_id": str(chat_id)}
+            if caption:
+                data["caption"] = str(caption)[:1024]
+            r = requests.post(
+                f"https://api.telegram.org/bot{BOT_TOKEN}/sendDocument",
+                data=data, files={"document": f}, timeout=90)
+        d = r.json()
+        if not d.get("ok"):
+            print(f"  sendDocument failed: {d.get('description')}")
+        return bool(d.get("ok"))
+    except Exception as e:
+        print(f"  sendDocument error: {e}")
+        return False
+
+
+# ------------------------------------------------------------------
+# HTTP session + crt.sh
+# ------------------------------------------------------------------
+
+def make_session():
+    s = requests.Session()
+    s.headers.update({"User-Agent": UA, "Accept-Language": "en-US,en;q=0.9"})
+    return s
+
+
+def crtsh_query(session, query, timeout=35):
+    url = f"{CRTSH_BASE}?q={quote_plus(query)}&output=json"
+    for attempt in range(3):
+        try:
+            r = session.get(url, timeout=timeout)
+            if r.status_code == 200:
+                try:
+                    return r.json()
+                except Exception:
+                    return None
+            time.sleep(3 * (attempt + 1))
+        except Exception:
+            if attempt < 2:
+                time.sleep(3 * (attempt + 1))
+    return None
+
+
+def store_first_cert(session, domain):
+    """True birthday of a store host = its OLDEST certificate ever (crt.sh
+    includes expired certs). Returns an aware datetime, or None on failure
+    (a later tick / the other watcher will retry)."""
+    rows = crtsh_query(session, domain)
+    if not rows:
+        return None
+    earliest = None
+    for row in rows:
+        nb = row.get("not_before")
+        if not nb:
+            continue
+        try:
+            dt = datetime.fromisoformat(nb.replace("Z", "+00:00"))
+        except Exception:
+            continue
+        if earliest is None or dt < earliest:
+            earliest = dt
+    return earliest
+
+
+# ------------------------------------------------------------------
+# Store liveness + prove-it's-not-old veto
+# ------------------------------------------------------------------
+
+def quick_store_check(domain):
+    info = {"status": "dead", "custom_domain": "", "title": "",
+            "email": "", "copyright_year": None}
+    try:
+        r = requests.get(f"https://{domain}", headers={"User-Agent": UA},
+                         timeout=12, allow_redirects=True)
+    except Exception:
+        return info
+    if r.status_code != 200:
+        return info
+    final_host = urlparse(r.url).netloc.lower().replace("www.", "")
+    if final_host and final_host != domain:
+        info["custom_domain"] = final_host
+    text = r.text[:400000]
+    m = re.search(r"<title[^>]*>([^<]{2,140})", text, re.I)
+    if m:
+        info["title"] = htmlmod.unescape(m.group(1)).strip()
+    body = re.sub(r"<script[\s\S]*?</script>", " ", text)
+    body = re.sub(r"<style[\s\S]*?</style>", " ", body)
+    body = htmlmod.unescape(re.sub(r"<[^>]+>", " ", body))
+    for e in EMAIL_RE.findall(body):
+        e = e.strip(".,;:()[]\"'").lower()
+        if any(b in e for b in EMAIL_BAD):
+            continue
+        info["email"] = e
+        break
+    cy = re.search(r"(?:©|&copy;|copyright)[^\d]{0,15}((?:19|20)\d{2})", text + " " + body, re.I)
+    if cy:
+        try:
+            info["copyright_year"] = int(cy.group(1))
+        except Exception:
+            pass
+    info["status"] = "locked" if PASSWORD_HINTS.search(text) else "live"
+    return info
+
+
+def is_provably_old(session, domain, max_age_days, custom_domain="",
+                    copyright_year=None):
+    """(True, why) when an INDEPENDENT source proves the store is older than
+    max_age_days — used to veto renewal certs of ancient stores. crt.sh
+    alone lies when its history has gaps; copyright years and the Wayback
+    Machine don't."""
+    now = datetime.now(timezone.utc)
+    if copyright_year and copyright_year < now.year:
+        mid = datetime(copyright_year, 7, 1, tzinfo=timezone.utc)
+        if (now - mid).days > max_age_days:
+            return True, f"copyright ©{copyright_year}"
+    hosts = []
+    if custom_domain:
+        hosts.append(custom_domain.lower().replace("www.", ""))
+    hosts.append(domain)
+    for host in hosts:
+        if not host:
+            continue
+        try:
+            r = session.get(
+                "https://web.archive.org/cdx/search/cdx?url=" + host +
+                "&matchType=domain&output=json&fl=timestamp"
+                "&filter=statuscode:200&limit=1", timeout=10)
+            data = r.json()
+            if isinstance(data, list) and len(data) >= 2:
+                ts = str(data[1][0])
+                snap = datetime.strptime(ts[:8], "%Y%m%d").replace(tzinfo=timezone.utc)
+                if (now - snap).days > max_age_days:
+                    return True, f"Wayback snapshot since {ts[:8]}"
+        except Exception:
+            continue
+    return False, ""
+
+
+# ------------------------------------------------------------------
+# Cookie-Editor export -> Playwright cookies
+# ------------------------------------------------------------------
+
+def load_cookie_editor(path):
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    if not isinstance(raw, list) or not raw:
+        return None
+    now = time.time()
+    out = []
+    for c in raw:
+        try:
+            if not isinstance(c, dict) or "name" not in c:
+                continue
+            exp = c.get("expirationDate") or c.get("expires")
+            if exp and float(exp) < now:
+                continue
+            secure = bool(c.get("secure"))
+            same_site = (c.get("sameSite") or "unspecified").lower()
+            same_site = {"no_restriction": "None", "unspecified": "None",
+                         "none": "None", "lax": "Lax",
+                         "strict": "Strict"}.get(same_site, "Lax")
+            if same_site == "None" and not secure:
+                same_site = "Lax"
+            entry = {"name": c["name"], "value": c.get("value", ""),
+                     "domain": c["domain"], "path": c.get("path", "/"),
+                     "httpOnly": bool(c.get("httpOnly")),
+                     "secure": secure, "sameSite": same_site}
+            if exp:
+                entry["expires"] = float(exp)
+            out.append(entry)
+        except Exception:
+            continue
+    return out or None
+
+
+# ------------------------------------------------------------------
+# /find — Google Maps local business scrape
+# ------------------------------------------------------------------
+
+def _dismiss_consent(page):
+    for label in ("Accept all", "I agree", "Accept", "Agree", "Got it",
+                  "Reject all", "Decline optional cookies",
+                  "Only allow essential cookies"):
+        try:
+            btn = page.query_selector(f"button:has-text('{label}')")
+            if btn and btn.is_visible():
+                btn.click()
+                time.sleep(random.uniform(1.0, 2.0))
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def _maps_blocked(page):
+    url = page.url
+    try:
+        text = page.inner_text("body").lower()
+    except Exception:
+        text = ""
+    return ("google.com/sorry" in url) or ("unusual traffic" in text) or \
+           ("detected unusual traffic" in text)
+
+
+def _parse_place_panel(page):
+    out = {}
+    try:
+        for sel in ("h1.DUwDvf", "h1.fontHeadlineLarge", '[role="main"] h1'):
+            el = page.query_selector(sel)
+            if el:
+                t = el.inner_text().strip()
+                if t and "result" not in t.lower() and len(t) > 1:
+                    out["name"] = t
+                    break
+        el = page.query_selector("div.fontDisplayLarge, span.ceNzKf")
+        if el:
+            t = el.inner_text().strip()
+            if any(ch.isdigit() for ch in t):
+                out["rating"] = t
+        for sel in ('button[aria-label*="review"]', 'button[aria-label*="Review"]',
+                    'span[aria-label*="review"]'):
+            el = page.query_selector(sel)
+            if el:
+                m = re.search(r"([\d,]+)", el.get_attribute("aria-label") or "")
+                if m:
+                    out["reviews"] = int(m.group(1).replace(",", ""))
+                    break
+        for btn in page.query_selector_all('button[data-item-id="address"]'):
+            t = btn.inner_text().strip()
+            if len(t) > 5:
+                out["address"] = t
+                break
+        for btn in page.query_selector_all('button[data-item-id^="phone"]'):
+            aria = btn.get_attribute("data-item-id") or ""
+            m = re.search(r"phone:tel:([\d+\-\s()]+)", aria)
+            if m:
+                out["phone"] = m.group(1).strip()
+                break
+            t = btn.inner_text().strip()
+            if t and any(ch.isdigit() for ch in t):
+                out["phone"] = t
+                break
+        for a in page.query_selector_all('a[data-item-id="authority"]'):
+            href = a.get_attribute("href")
+            if href and href.startswith("http"):
+                out["website"] = href
+                break
+    except Exception as e:
+        print(f"    place parse error: {e}")
+    return out
+
+
+
+def _website_email(url):
+    """First real email on the business\'s own site (home + contact-ish pages).
+    No Google budget used — plain HTTP fetches only."""
+    if not url:
+        return ""
+    try:
+        base = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+    except Exception:
+        return ""
+    pages = [url] + [base + p for p in ("/contact", "/contact-us", "/about")]
+    seen = set()
+    for u in pages:
+        if u in seen:
+            continue
+        seen.add(u)
+        try:
+            r = requests.get(u, headers={"User-Agent": UA}, timeout=8,
+                             allow_redirects=True)
+        except Exception:
+            continue
+        if r.status_code != 200:
+            continue
+        text = r.text[:300000]
+        text = re.sub(r"<script[\s\S]*?</script>", " ", text)
+        text = re.sub(r"<style[\s\S]*?</style>", " ", text)
+        text = htmlmod.unescape(re.sub(r"<[^>]+>", " ", text))
+        for e in EMAIL_RE.findall(text):
+            e = e.strip(".,;:()[]\"'").lower()
+            if any(b in e for b in EMAIL_BAD):
+                continue
+            return e
+    return ""
+
+
+def _squash(s):
+    return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def _mask_email(e):
+    if "@" not in (e or ""):
+        return e
+    local, dom = e.split("@", 1)
+    return (local[:1] or "x") + "***@" + dom
+
+
+def _mask_phone(p):
+    digits = re.sub(r"\D", "", p or "")
+    return "****" + digits[-4:] if len(digits) >= 4 else "****"
+
+
+def find_job(data):
+    chat_id = str(data.get("chat_id", ""))
+    city = str(data.get("city", "")).strip()
+    niche = str(data.get("niche", "")).replace("_", " ").strip()
+    want = max(1, min(int(data.get("count") or 20), 60))
+    rc = data.get("review_cap")
+    review_cap = None
+    try:
+        if rc not in (None, "", "skip"):
+            review_cap = max(0, int(rc))
+    except Exception:
+        review_cap = None
+    sample_mode = bool(data.get("sample_mode"))
+    include_seen = bool(data.get("include_seen"))
+    job_id = str(data.get("job_id") or f"find-{int(time.time())}")
+    campaign = f"{niche} in {city}"
+    started = time.time()
+
+    cookies = load_cookie_editor(GM_COOKIES_PATH)
+    if not cookies:
+        send_telegram(chat_id,
+            "⚠️ No gm_cookies.json on this runner — scraping Google Maps "
+            "logged-out. If you see a CAPTCHA/blocked message below, add the "
+            "GM_COOKIES_JSON secret (Cookie-Editor export of google.com while "
+            "logged in).")
+    send_telegram(chat_id,
+        f"🗺️ Scraping Google Maps: {niche} in {city} (up to {want})...\n"
+        "⏱️ A few minutes — each listing is opened live for phone, website "
+        "and email.")
+
+    places = []
+    blocked = False
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(
+                headless=True,
+                args=["--disable-blink-features=AutomationControlled",
+                      "--no-sandbox", "--disable-dev-shm-usage"])
+            ctx = browser.new_context(
+                viewport={"width": 1366, "height": 900}, user_agent=UA,
+                locale="en-GB", timezone_id="Europe/London",
+                extra_http_headers={"Accept-Language": "en-GB,en;q=0.9"})
+            if cookies:
+                try:
+                    ctx.add_cookies(cookies)
+                except Exception as e:
+                    print(f"  could not add gm cookies: {e}")
+            page = ctx.new_page()
+            try:
+                page.goto("https://www.google.com/maps/search/" +
+                          quote_plus(f"{niche} in {city}"),
+                          wait_until="domcontentloaded", timeout=60000)
+                time.sleep(random.uniform(2.0, 3.5))
+                _dismiss_consent(page)
+                time.sleep(2.0)
+                if _maps_blocked(page):
+                    blocked = True
+                else:
+                    try:
+                        page.wait_for_selector("a.hfpxzc", timeout=15000)
+                    except Exception:
+                        pass
+                    links = {}
+                    scrolls = 0
+                    # Scroll the results feed until we have enough candidates
+                    # or Maps stops growing the list.
+                    while len(links) < want * 2 and scrolls < 12 and \
+                            time.time() - started < MAX_JOB_SECONDS - 240:
+                        try:
+                            cards = page.eval_on_selector_all(
+                                "a.hfpxzc",
+                                "els => els.map(e => ({href: e.href, "
+                                "label: (e.getAttribute('aria-label')||'')}))")
+                            for c in cards:
+                                href = c.get("href") or ""
+                                if href.startswith("http") and href not in links:
+                                    links[href] = c.get("label") or ""
+                        except Exception:
+                            pass
+                        try:
+                            page.mouse.wheel(0, 3200)
+                        except Exception:
+                            pass
+                        time.sleep(random.uniform(1.6, 2.8))
+                        scrolls += 1
+
+                    for i, (href, label) in enumerate(links.items()):
+                        if len(places) >= want * 2 or \
+                                time.time() - started > MAX_JOB_SECONDS - 180:
+                            break
+                        try:
+                            page.goto(href, wait_until="domcontentloaded",
+                                      timeout=45000)
+                            time.sleep(random.uniform(1.4, 2.6))
+                            info = _parse_place_panel(page)
+                            if info.get("name"):
+                                info["maps_url"] = href
+                                places.append(info)
+                                print(f"    🗺️ {info['name']}")
+                        except Exception as e:
+                            print(f"    place visit failed: {str(e)[:80]}")
+            finally:
+                try:
+                    browser.close()
+                except Exception:
+                    pass
+    except Exception as e:
+        send_telegram(chat_id, f"⚠️ Maps scrape crashed: {str(e)[:300]}")
+        return
+
+    if blocked:
+        send_telegram(chat_id,
+            "🚫 Google Maps blocked this runner (CAPTCHA / unusual-traffic "
+            "wall). Fix: export your google.com cookies with the Cookie-Editor "
+            "extension while logged in, save as the GM_COOKIES_JSON GitHub "
+            "secret, and re-run /find. Your search credit was NOT spent.")
+        # Put the job back so the user isn't charged for a blocked run.
+        data.pop("resume_after", None)
+        redis("RPUSH", JOBS_KEY, json.dumps(data))
+        if data.get("user_id"):
+            redis_del(f"inflight:{data['user_id']}")
+        return
+
+    if not places:
+        send_telegram(chat_id,
+            f"No {niche} listings found in {city} (or the results panel never "
+            "loaded). Try a bigger nearby city or a broader niche word.")
+        return
+
+    # ── filter: review cap + dedupe ──
+    kept = []
+    seen_keys = set()
+    for pl in places:
+        if review_cap is not None and \
+                (pl.get("reviews") or 0) > review_cap:
+            continue
+        key = "lb:" + _squash(pl.get("name")) + "|" + \
+            _squash(pl.get("phone") or pl.get("website") or pl.get("address"))
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        pl["dedup_id"] = key
+        if not include_seen and redis("HGET", "seen", key):
+            continue
+        kept.append(pl)
+        if len(kept) >= want:
+            break
+
+    already = len(places) - len(kept)
+    if not kept:
+        send_telegram(chat_id,
+            f"✓ Found {len(places)} listings in {city} — all already scraped "
+            "before. Add the word rescan to see them again "
+            f"(e.g. /find {city} {niche} {want} rescan).")
+        return
+
+    # ── enrich: website email + score ──
+    results = []
+    for pl in kept:
+        if time.time() - started > MAX_JOB_SECONDS - 60:
+            break
+        email = _website_email(pl.get("website")) if pl.get("website") else ""
+        score = 0
+        if email:
+            score += 25
+        if pl.get("phone"):
+            score += 15
+        if pl.get("website"):
+            score += 15
+        try:
+            if float(pl.get("rating") or 0) >= 4.2:
+                score += 10
+        except Exception:
+            pass
+        if (pl.get("reviews") or 999) <= 50:
+            score += 10
+        rec = {
+            "name": pl.get("name", ""),
+            "address": pl.get("address", ""),
+            "phone": pl.get("phone", ""),
+            "website": pl.get("website", ""),
+            "rating": pl.get("rating", ""),
+            "reviews": pl.get("reviews", 0),
+            "email": email,
+            "maps_url": pl.get("maps_url", ""),
+            "score": score,
+            "dedup_id": pl["dedup_id"],
+        }
+        results.append(rec)
+        redis("HSET", "seen", pl["dedup_id"],
+              json.dumps({"ts": datetime.now(timezone.utc).isoformat()}))
+
+    # ── persist leads for /mark, /leads, /campaigns ──
+    for rec in results:
+        redis("HSET", "leads:status", rec["dedup_id"], json.dumps({
+            "name": rec["name"], "phone": rec["phone"], "email": rec["email"],
+            "score": rec["score"], "campaign": campaign, "status": "new",
+            "updated": datetime.now(timezone.utc).isoformat()[:16],
+        }))
+        redis("SADD", "status:new", rec["dedup_id"])
+        redis("SADD", "campaigns:all", campaign)
+        redis("SADD", f"campaign:{campaign}:leads", rec["dedup_id"])
+
+    lastfind = [{
+        "index": i + 1, "name": r["name"], "phone": r["phone"],
+        "email": r["email"], "score": r["score"], "campaign": campaign,
+        "dedup_id": r["dedup_id"],
+    } for i, r in enumerate(results)]
+    redis_set(f"lastfind:{chat_id}", json.dumps(lastfind))
+
+    # ── report ──
+    header = (f"📍 {niche.title()} in {city.title()} — {len(results)} lead(s)"
+              f" (scanned {len(places)} listings")
+    if review_cap is not None:
+        header += f", ≤{review_cap} reviews"
+    if already > 0:
+        header += f", {already} already-known skipped"
+    header += ")"
+    if sample_mode:
+        header += "\n🧪 SAMPLE MODE — contact details are masked."
+    header += "\n\nType /mark 1 contacted to track a lead's status."
+
+    lines = [header, ""]
+    for i, r in enumerate(results, 1):
+        phone = _mask_phone(r["phone"]) if sample_mode else r["phone"]
+        email = _mask_email(r["email"]) if sample_mode else r["email"]
+        line = (f"[{i}] {r['name']} — score {r['score']}\n"
+                f"    📍 {r['address'] or '—'}\n")
+        if r["rating"]:
+            line += f"    ⭐ {r['rating']}" + \
+                (f" ({r['reviews']} reviews)" if r["reviews"] else "") + "\n"
+        if phone:
+            line += f"    📞 {phone}\n"
+        if r["website"]:
+            line += f"    🌐 {r['website']}\n"
+        if email:
+            line += f"    📧 {email}\n"
+        if r["maps_url"]:
+            line += f"    🗺️ {r['maps_url']}\n"
+        lines.append(line.rstrip())
+    report = "\n\n".join(lines)
+
+    exports_dir = BASE_DIR / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    safe_campaign = re.sub(r"[^a-z0-9]+", "_", campaign.lower())[:40]
+    txt_path = exports_dir / f"find_{stamp}_{safe_campaign}.txt"
+    txt_path.write_text(report, encoding="utf-8")
+
+    send_telegram(chat_id, report[:3900])
+    if len(report) > 3900:
+        send_telegram_document(chat_id, txt_path,
+                               caption=f"{len(results)} leads — full report")
+    else:
+        send_telegram_document(chat_id, txt_path,
+                               caption="Copy-paste report file")
+
+
+
+# ------------------------------------------------------------------
+# /fresh tick — one crt.sh letter-slice + a batch of age-checks per run
+# ------------------------------------------------------------------
+
+def fresh_tick():
+    cfg_raw = redis_get(FRESH_CONFIG_KEY)
+    if not cfg_raw:
+        return
+    try:
+        cfg = json.loads(cfg_raw)
+    except Exception:
+        return
+    chat_id = str(cfg.get("chat_id", ""))
+    if not chat_id:
+        return
+    max_age = int(cfg.get("max_age_days", 30))
+    report_cap = max(1, int(cfg.get("count", 15)))
+
+    try:
+        sweep = json.loads(redis_get(FRESH_SWEEP_KEY) or "{}")
+    except Exception:
+        sweep = {}
+    letters = "abcdefghijklmnopqrstuvwxyz0123456789"
+    i = int(sweep.get("i", 0)) % len(letters)
+    letter = letters[i]
+    sweep["i"] = i + 1
+    redis_set(FRESH_SWEEP_KEY, json.dumps(sweep))
+
+    session = make_session()
+    rows = crtsh_query(session, f"%.{letter}.myshopify.com", timeout=45)
+    if not rows:
+        print(f"  fresh tick: crt.sh gave nothing for letter {letter}")
+        return
+
+    domains = {}
+    for row in rows:
+        nb = row.get("not_before") or ""
+        for n in str(row.get("name_value") or "").split("\n"):
+            d = n.strip().lower().lstrip("*.").rstrip(".")
+            m = STORE_DOMAIN_RE.match(d)
+            if not m or m.group(1) in CRTSH_INFRA_LABELS:
+                continue
+            if d not in domains or nb > domains[d]:
+                domains[d] = nb
+
+    unchecked = [d for d in domains if not redis_sismember(FRESH_PROCESSED_KEY, d)]
+    checked = 0
+    now = datetime.now(timezone.utc)
+    day = now.strftime("%Y-%m-%d")
+
+    for d in unchecked:
+        if checked >= FRESH_AGE_CHECKS_PER_RUN:
+            break
+        first = store_first_cert(session, d)
+        redis_sadd(FRESH_PROCESSED_KEY, d)
+        checked += 1
+        if not first:
+            continue                      # crt.sh hiccup — next tick retries
+        age_days = (now - first).days
+        if age_days > max_age:
+            print(f"  fresh tick: {d} renewal of a {age_days}d-old store — skipped")
+            continue
+        info = quick_store_check(d)
+        old, why = is_provably_old(session, d, max_age,
+                                   info.get("custom_domain", ""),
+                                   info.get("copyright_year"))
+        if old:
+            print(f"  fresh tick: {d} vetoed — provably old: {why}")
+            continue
+        reported = redis("INCR", f"fresh:reported:{day}") or 0
+        if reported > report_cap:
+            break
+        icon = {"live": "🟢", "locked": "🔒", "dead": "💀"}.get(
+            info.get("status"), "❔")
+        lines = [
+            "⚡ NEW — fresh Shopify store spotted (crt.sh sweep)",
+            "",
+            f"{d} {icon}",
+            f"🎂 {first.strftime('%Y-%m-%d')} ({age_days}d old)",
+        ]
+        if info.get("custom_domain"):
+            lines.append(f"🌐 {info['custom_domain']}")
+        if info.get("title"):
+            lines.append(f"🏷️ {info['title']}")
+        if info.get("email"):
+            lines.append(f"📧 {info['email']}")
+        lines.append(f"🔗 https://{d}")
+        send_telegram(chat_id, "\n".join(lines))
+        print(f"  fresh tick: REPORTED {d} ({age_days}d old)")
+
+    print(f"  fresh tick: letter={letter} pool={len(domains)} "
+          f"unchecked={len(unchecked)} age-checked={checked}")
+
+
+# ------------------------------------------------------------------
+# Job dispatch
+# ------------------------------------------------------------------
+
+def handle_job(data):
+    jtype = str(data.get("type") or ("find" if data.get("city") else "")).lower()
+    uid = str(data.get("user_id") or "")
+    try:
+        if jtype == "discovery":
+            import web_discovery
+            web_discovery.process_job(data)
+        elif jtype == "fbscrape":
+            import fb_scraper_job
+            fb_scraper_job.process_job(data)
+        elif jtype == "find":
+            find_job(data)
+        else:
+            send_telegram(str(data.get("chat_id", "")),
+                          f"⚠️ Unknown job type '{jtype}' — job skipped.")
+    finally:
+        # The bot sets inflight:{uid} the moment a job is queued; clear it the
+        # moment the job ends so the user is never permanently locked out.
+        if uid:
+            redis_del(f"inflight:{uid}")
+
+
+# ------------------------------------------------------------------
+# Main loop
+# ------------------------------------------------------------------
+
+def main():
+    if not REDIS_URL or not REDIS_TOKEN:
+        print("UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN missing")
+        sys.exit(1)
+    if not BOT_TOKEN:
+        print("SCRAPER_BOT_TOKEN missing — Telegram reports disabled")
+
+    print(f"maps daemon starting — RUN_MODE={RUN_MODE}, "
+          f"crtsh={CRTSH_BASE}")
+    while True:
+        job_raw = redis("LPOP", JOBS_KEY)
+        if job_raw:
+            try:
+                data = json.loads(job_raw)
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                print(f"job {data.get('job_id')} ({data.get('type')}) starting")
+                try:
+                    handle_job(data)
+                except Exception as e:
+                    print(f"job crashed: {e}")
+                    send_telegram(str(data.get("chat_id", "")),
+                                  f"⚠️ Job {data.get('job_id')} crashed: "
+                                  f"{str(e)[:300]}")
+                    if data.get("user_id"):
+                        redis_del(f"inflight:{data['user_id']}")
+            else:
+                print("  skipped unparseable job payload")
+        else:
+            fresh_tick()
+        if RUN_MODE == "once":
+            break
+        time.sleep(LOOP_SECONDS)
+
+
+if __name__ == "__main__":
+    main()
