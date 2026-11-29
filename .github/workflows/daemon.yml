@@ -105,6 +105,35 @@ jobs:
             echo "no fb_state.json on this runner — fb jobs will be re-queued for the local PC daemon"
           fi
 
+      # FAIL FAST: if SCRAPER_BOT_TOKEN still holds the OLD bot's token, the
+      # run used to scrape happily for 20 minutes and then drop every result
+      # with "FAILED Unauthorized". This step checks the token BEFORE any job
+      # runs, so a stale secret shows up as a red X here with the exact fix.
+      - name: Verify Telegram bot token (fails fast if the secret is stale)
+        env:
+          SCRAPER_BOT_TOKEN: ${{ secrets.SCRAPER_BOT_TOKEN }}
+        run: |
+          python3 - <<'PY'
+          import os, json, urllib.request
+          tok = os.environ.get("SCRAPER_BOT_TOKEN", "")
+          if not tok:
+              print("::error ::SCRAPER_BOT_TOKEN secret is empty - no results can be delivered")
+              raise SystemExit(1)
+          try:
+              r = urllib.request.urlopen(f"https://api.telegram.org/bot{tok}/getMe", timeout=15)
+              d = json.load(r)
+          except Exception as e:
+              print(f"::error ::Telegram token check failed: {e}")
+              raise SystemExit(1)
+          if d.get("ok"):
+              me = d["result"]
+              print(f"Token OK - bot @{me.get('username')} (id {me.get('id')})")
+          else:
+              print(f"::error ::Telegram REJECTED SCRAPER_BOT_TOKEN: {d.get('description')}")
+              print("::error ::Update the GitHub secret SCRAPER_BOT_TOKEN with your NEW bot token from @BotFather.")
+              raise SystemExit(1)
+          PY
+
       - name: Run the daemon (single pass)
         env:
           UPSTASH_REDIS_REST_URL: ${{ secrets.UPSTASH_REDIS_REST_URL }}

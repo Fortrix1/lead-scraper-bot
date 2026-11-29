@@ -144,6 +144,52 @@ def tg_call(method, payload, timeout=25):
         return None
 
 
+def _tg_advice(description):
+    """Translate a Telegram API error into the exact fix, so a delivery
+    failure is never a silent dead end again."""
+    d = str(description or "").lower()
+    if "unauthorized" in d:
+        return ("  -> SCRAPER_BOT_TOKEN was REJECTED (401 Unauthorized). This daemon is still "
+                "using the OLD bot token. Fix: GitHub repo -> Settings -> Secrets and "
+                "variables -> Actions -> update SCRAPER_BOT_TOKEN with the NEW token from "
+                "@BotFather, and update the same variable in your local PC environment, "
+                "then re-run.")
+    if "forbidden" in d or "blocked" in d:
+        return ("  -> Telegram refused to message this chat (403). Open the NEW bot in "
+                "Telegram and press /start first - a bot can only message a user who "
+                "has started it.")
+    if "chat not found" in d:
+        return ("  -> 'chat not found': this job was queued from a different bot/account. "
+                "Press /start on the NEW bot and run the search again so the job carries "
+                "the right chat id.")
+    return ""
+
+
+def verify_bot_token():
+    """Prove the token works BEFORE burning a whole job. Returns True/False.
+    A wrong/revoked token makes every result undeliverable, so the daemon
+    refuses to run instead of scraping for 20 minutes and dropping everything."""
+    if not BOT_TOKEN:
+        print("SCRAPER_BOT_TOKEN is EMPTY - no results can be delivered. "
+              "Set the secret (GitHub Actions) or env var (local PC).")
+        return False
+    try:
+        d = requests.get(f"https://api.telegram.org/bot{BOT_TOKEN}/getMe",
+                         timeout=15).json()
+    except Exception as e:
+        print(f"Token check failed (network): {e}")
+        return False
+    if d.get("ok"):
+        me = d["result"]
+        print(f"Telegram token OK - bot @{me.get('username')} (id {me.get('id')})")
+        return True
+    print("!" * 60)
+    print("TELEGRAM REJECTED SCRAPER_BOT_TOKEN:", d.get("description"))
+    print(_tg_advice(d.get("description")))
+    print("!" * 60)
+    return False
+
+
 def send_telegram(chat_id, text):
     if not chat_id:
         print("  telegram skipped: empty chat_id!")
@@ -156,7 +202,14 @@ def send_telegram(chat_id, text):
             "disable_web_page_preview": True,
         })
         ok = bool(d and d.get("ok"))
-        print("  telegram to chat " + str(chat_id) + ": " + ("OK" if ok else "FAILED " + str((d or {}).get("description"))))
+        if ok:
+            print("  telegram to chat " + str(chat_id) + ": OK")
+        else:
+            desc = (d or {}).get("description")
+            print("  telegram to chat " + str(chat_id) + ": FAILED " + str(desc))
+            advice = _tg_advice(desc)
+            if advice:
+                print(advice)
         time.sleep(0.4)
 
 
@@ -897,8 +950,10 @@ def main():
     if not REDIS_URL or not REDIS_TOKEN:
         print("UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN missing")
         sys.exit(1)
-    if not BOT_TOKEN:
-        print("SCRAPER_BOT_TOKEN missing — Telegram reports disabled")
+    if not verify_bot_token():
+        print("Refusing to run: with a bad token every scraped result would be "
+              "thrown away. Fix SCRAPER_BOT_TOKEN first (see the advice above).")
+        sys.exit(1)
 
     print(f"maps daemon starting — RUN_MODE={RUN_MODE}, "
           f"crtsh={CRTSH_BASE}")
