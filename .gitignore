@@ -24,3 +24,8 @@ node_modules/
 cookies/
 *.cookies.json
 discovery_cache.db
+
+# Facebook authentication data
+cookies.json
+fb_state.json
+fb_debug/
