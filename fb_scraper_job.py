@@ -12,7 +12,8 @@ session after 25 minutes of nothing. If the session is missing, expired, or
 Facebook is showing a checkpoint/2FA wall on it, the user gets an exact
 Telegram message telling them what to do — no more silent empty runs.
 """
-import asyncio, glob, json, os, subprocess, sys, time
+import asyncio, glob, html as htmlmod, json, os, subprocess, sys, time
+from urllib.parse import quote_plus
 from pathlib import Path
 
 import maps_daemon as md
@@ -42,6 +43,139 @@ def card(r, n):
     if r.get("error"):
         lines.append(f"   ⚠️ {r['error']}")
     return "\n".join(lines)
+
+def _esc(s):
+    return htmlmod.escape(str(s if s is not None else ""))
+
+
+def write_fb_reports(kept, out_dir, query_label, filters_txt):
+    """Neat TXT + browser HTML for a finished Facebook job.
+
+    The HTML opens in any browser and every detail is a live link: the
+    profile name opens Facebook, 📍 searches the location on Google Maps,
+    🌐 opens their website, 📧 writes an email, 📱 starts a call.
+    """
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    base = Path(out_dir)
+    txt_path = base / f"fb_report_{stamp}.txt"
+    html_path = base / f"fb_report_{stamp}.html"
+    when = time.strftime("%Y-%m-%d %H:%M")
+    title = f"Facebook results — {query_label}"
+
+    # ── neat TXT ──
+    lines = [f"📘 {title}{filters_txt}", f"Generated: {when}",
+             f"{len(kept)} lead(s)", ""]
+    bar = "─" * 46
+    for n, r in enumerate(kept, 1):
+        lines.append(bar)
+        lines.append(f"{n}. {r.get('name') or '(no name)'}")
+        lines.append(f"   🔗 {r.get('url', '')}")
+        if r.get("location"):
+            lines.append(f"   📍 {r['location']}")
+        ago = r.get("last_post_days_ago")
+        if ago is not None:
+            tag = "🟢 active" if ago <= 7 else ("🟡" if ago <= 30 else "🟠")
+            lines.append(f"   🕒 last post: {r.get('last_post_date', '')} ({ago:.0f}d ago) {tag}")
+        else:
+            lines.append("   🕒 activity: unknown (no dated posts visible)")
+        if r.get("inferred_age_years") is not None:
+            lines.append(f"   🎂 ~{r['inferred_age_years']}y old")
+        if r.get("website"):
+            lines.append(f"   🌐 {r['website']}")
+        if r.get("email"):
+            lines.append(f"   📧 {r['email']}")
+        if r.get("phone"):
+            lines.append(f"   📱 {r['phone']}")
+        if r.get("error"):
+            lines.append(f"   ⚠️ {r['error']}")
+    lines.append(bar)
+    txt_path.write_text("\n".join(lines), encoding="utf-8")
+
+    # ── browser HTML ──
+    cards = []
+    for n, r in enumerate(kept, 1):
+        name = _esc(r.get("name") or "(no name)")
+        url = str(r.get("url") or "")
+        rows = []
+        if url:
+            rows.append('<a class="row" href="' + _esc(url) + '" target="_blank" rel="noopener">'
+                        '<span class="ico">📘</span><span>Facebook profile</span>'
+                        '<span class="go">open ↗</span></a>')
+        if r.get("location"):
+            loc = str(r["location"])
+            gm = ("https://www.google.com/maps/search/?api=1&query=" +
+                  quote_plus(loc))
+            rows.append('<a class="row" href="' + _esc(gm) + '" target="_blank" rel="noopener">'
+                        '<span class="ico">📍</span><span>' + _esc(loc) + '</span>'
+                        '<span class="go">map ↗</span></a>')
+        ago = r.get("last_post_days_ago")
+        if ago is not None:
+            tag = "🟢 active" if ago <= 7 else ("🟡" if ago <= 30 else "🟠")
+            rows.append('<div class="row"><span class="ico">🕒</span><span>last post: '
+                        + _esc(str(r.get("last_post_date") or "")) + ' ('
+                        + f"{ago:.0f}" + 'd ago) ' + tag + '</span></div>')
+        else:
+            rows.append('<div class="row"><span class="ico">🕒</span>'
+                        '<span>activity unknown (no dated posts visible)</span></div>')
+        if r.get("inferred_age_years") is not None:
+            rows.append('<div class="row"><span class="ico">🎂</span><span>~'
+                        + str(r["inferred_age_years"]) + 'y old</span></div>')
+        if r.get("website"):
+            w = str(r["website"])
+            host = w.split("//")[-1].split("/")[0]
+            rows.append('<a class="row" href="' + _esc(w) + '" target="_blank" rel="noopener">'
+                        '<span class="ico">🌐</span><span>' + _esc(host) + '</span>'
+                        '<span class="go">open ↗</span></a>')
+        if r.get("email"):
+            e = str(r["email"])
+            rows.append('<a class="row" href="mailto:' + _esc(e) + '">'
+                        '<span class="ico">📧</span><span>' + _esc(e) + '</span>'
+                        '<span class="go">write ↗</span></a>')
+        if r.get("phone"):
+            tel = "".join(ch for ch in str(r["phone"]) if ch.isdigit() or ch == "+")
+            rows.append('<a class="row" href="tel:' + _esc(tel) + '">'
+                        '<span class="ico">📱</span><span>' + _esc(str(r["phone"])) + '</span>'
+                        '<span class="go">call ↗</span></a>')
+        head_link = ('<a href="' + _esc(url) + '" target="_blank" rel="noopener">' + name + '</a>') if url else name
+        cards.append('<article class="card"><div class="top"><span class="num">#'
+                     + str(n) + '</span><h2>' + head_link + '</h2></div>'
+                     '<div class="rows">' + "".join(rows) + '</div></article>')
+
+    head = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>' + _esc(title) + '</title>'
+        '<style>'
+        ':root{--bg:#0b1220;--card:#111c33;--line:#1f2c4d;--txt:#e6edf7;--mut:#8ea0bf;--acc:#38bdf8}'
+        '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);'
+        'font:15px/1.5 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;padding:28px 14px 60px}'
+        'a{color:var(--acc);text-decoration:none}'
+        'header{max-width:820px;margin:0 auto 18px}'
+        'h1{font-size:22px;margin:0 0 6px}.meta{color:var(--mut);font-size:13px}'
+        'main{max-width:820px;margin:0 auto;display:grid;gap:14px}'
+        '.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}'
+        '.top{display:flex;align-items:center;gap:10px}'
+        '.num{color:var(--mut);font-size:13px;min-width:30px}'
+        'h2{font-size:17px;margin:0;flex:1}'
+        '.rows{margin-top:10px;display:grid;gap:6px}'
+        '.row{display:flex;align-items:center;gap:10px;background:#0b1428;border:1px solid var(--line);'
+        'border-radius:10px;padding:10px 12px;color:var(--txt)}'
+        'a.row:hover{border-color:var(--acc)}'
+        '.ico{width:22px;text-align:center}'
+        '.go{margin-left:auto;color:var(--mut);font-size:12px;white-space:nowrap}'
+        'footer{max-width:820px;margin:26px auto 0;color:var(--mut);font-size:12px;text-align:center}'
+        '</style></head><body>'
+    )
+    body = (
+        '<header><h1>📘 ' + _esc(title) + '</h1>'
+        '<div class="meta">Generated ' + when + ' · ' + str(len(kept)) + ' lead(s)</div></header>'
+        '<main>' + "".join(cards) + '</main>'
+        '<footer>Tap any row to open it — profile, map, website, email or call.</footer>'
+        '</body></html>'
+    )
+    html_path.write_text(head + body, encoding="utf-8")
+    return str(txt_path), str(html_path)
+
 
 
 def _session_help() -> str:
@@ -191,3 +325,15 @@ def process_job(data):
                                   caption=f"Facebook results — {len(kept)} leads (full JSON)")
     except Exception as e:
         print(f"  FB document send failed: {e}")
+
+    # ── neat TXT + browser HTML (clickable phone / email / website / map) ──
+    try:
+        txt_path, html_path = write_fb_reports(
+            kept, out, f'{ftype} "{data.get("query", "")}"', ftxt)
+        md.send_telegram_document(chat_id, txt_path,
+                                  caption=f"📄 TXT report — {len(kept)} leads, ready to copy")
+        md.send_telegram_document(chat_id, html_path,
+                                  caption="🌐 HTML report — open in your browser; tap any "
+                                          "phone, email or link to go straight there")
+    except Exception as e:
+        print(f"  FB report files failed: {e}")

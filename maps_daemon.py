@@ -527,6 +527,136 @@ def _mask_phone(p):
     return "****" + digits[-4:] if len(digits) >= 4 else "****"
 
 
+
+REPORT_FORMAT = os.environ.get("REPORT_FORMAT", "both").lower()  # both | txt | html
+
+
+def _esc(s):
+    return htmlmod.escape(str(s if s is not None else ""))
+
+
+def write_find_html_report(results, campaign, txt_path, sample_mode=False):
+    """Browser version of the /find report — saved next to the .txt file.
+
+    Every piece of info is a live link: tap the phone number to call it,
+    the email to write to it, the address to get directions, the globe to
+    open the business's own website. Opens on phone or PC, no internet
+    needed for the file itself.
+    """
+    html_path = Path(str(txt_path)).with_suffix(".html")
+    now = datetime.now().strftime("%Y-%m-%d %H:%M")
+    n_email = sum(1 for r in results if r.get("email"))
+    n_phone = sum(1 for r in results if r.get("phone"))
+    n_web = sum(1 for r in results if r.get("website"))
+
+    cards = []
+    for i, r in enumerate(results, 1):
+        name = _esc(r.get("name") or "Unnamed business")
+        score = int(r.get("score") or 0)
+        hot = '<span class="hot">🔥</span>' if score >= 70 else ""
+        maps_url = str(r.get("maps_url") or "")
+        address = str(r.get("address") or "")
+        if not maps_url and address:
+            maps_url = ("https://www.google.com/maps/dir/?api=1&destination=" +
+                        quote_plus(address))
+        rating = str(r.get("rating") or "")
+        reviews = r.get("reviews") or 0
+        stars_html = ""
+        if rating:
+            try:
+                v = max(0, min(5, int(round(float(rating)))))
+                stars_html = ('<div class="stars">' + "★" * v + "☆" * (5 - v) +
+                              ' <b>' + _esc(rating) + '</b>' +
+                              ((' · ' + str(int(reviews)) + ' reviews') if reviews else "") +
+                              '</div>')
+            except Exception:
+                pass
+        rows = []
+        if address:
+            rows.append('<a class="row" href="' + _esc(maps_url) + '" target="_blank" rel="noopener">'
+                        '<span class="ico">📍</span><span>' + _esc(address) + '</span>'
+                        '<span class="go">directions ↗</span></a>')
+        phone_disp = _mask_phone(r.get("phone")) if sample_mode else r.get("phone")
+        if phone_disp:
+            tel = re.sub(r"[\s().\-]+", "", str(phone_disp))
+            rows.append('<a class="row" href="tel:' + _esc(tel) + '">'
+                        '<span class="ico">📞</span><span>' + _esc(str(phone_disp)) + '</span>'
+                        '<span class="go">tap to call ↗</span></a>')
+        if r.get("website"):
+            w = str(r["website"])
+            host = w.split("//")[-1].split("/")[0]
+            rows.append('<a class="row" href="' + _esc(w) + '" target="_blank" rel="noopener">'
+                        '<span class="ico">🌐</span><span>' + _esc(host) + '</span>'
+                        '<span class="go">open site ↗</span></a>')
+        email_disp = _mask_email(r.get("email")) if sample_mode else r.get("email")
+        if email_disp:
+            rows.append('<a class="row" href="mailto:' + _esc(str(email_disp)) + '">'
+                        '<span class="ico">📧</span><span>' + _esc(str(email_disp)) + '</span>'
+                        '<span class="go">write ↗</span></a>')
+        btn = ""
+        if maps_url:
+            btn = ('<a class="btn" href="' + _esc(maps_url) +
+                   '" target="_blank" rel="noopener">Open in Google Maps ↗</a>')
+        tier = min(score // 25, 4)
+        cards.append('<article class="card"><div class="top">'
+                     '<span class="num">#' + str(i) + '</span>'
+                     '<h2>' + name + '</h2>'
+                     '<span class="score s' + str(tier) + '">' + str(score) + hot + '</span></div>'
+                     + stars_html +
+                     '<div class="rows">' + "".join(rows) + '</div>' + btn + '</article>')
+
+    head = (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<title>' + _esc(campaign) + ' — ' + str(len(results)) + ' leads</title>'
+        '<style>'
+        ':root{--bg:#0b1220;--card:#111c33;--line:#1f2c4d;--txt:#e6edf7;--mut:#8ea0bf;--acc:#38bdf8}'
+        '*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--txt);'
+        'font:15px/1.5 -apple-system,"Segoe UI",Roboto,Arial,sans-serif;padding:28px 14px 60px}'
+        'a{color:var(--acc);text-decoration:none}'
+        'header{max-width:820px;margin:0 auto 18px}'
+        'h1{font-size:22px;margin:0 0 6px}.meta{color:var(--mut);font-size:13px}'
+        '.chips{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}'
+        '.chip{background:var(--card);border:1px solid var(--line);border-radius:999px;'
+        'padding:6px 12px;font-size:13px;color:var(--mut)}.chip b{color:var(--txt)}'
+        'main{max-width:820px;margin:0 auto;display:grid;gap:14px}'
+        '.card{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:18px}'
+        '.top{display:flex;align-items:center;gap:10px}'
+        '.num{color:var(--mut);font-size:13px;min-width:30px}'
+        'h2{font-size:17px;margin:0;flex:1}'
+        '.score{background:#123a5e;color:#7dd3fc;border-radius:8px;padding:3px 10px;'
+        'font-weight:700;font-size:13px;white-space:nowrap}'
+        '.score.s1{background:#3b2f0b;color:#fde047}.score.s2{background:#3a2410;color:#fdba74}'
+        '.score.s3{background:#123a5e;color:#7dd3fc}.score.s4{background:#14532d;color:#86efac}'
+        '.hot{margin-left:4px}'
+        '.stars{color:#fbbf24;margin:8px 0 2px;font-size:14px}.stars b{color:var(--txt)}'
+        '.rows{margin-top:8px;display:grid;gap:6px}'
+        '.row{display:flex;align-items:center;gap:10px;background:#0b1428;border:1px solid var(--line);'
+        'border-radius:10px;padding:10px 12px;color:var(--txt)}'
+        'a.row:hover{border-color:var(--acc)}'
+        '.ico{width:22px;text-align:center}'
+        '.go{margin-left:auto;color:var(--mut);font-size:12px;white-space:nowrap}'
+        '.btn{display:inline-block;margin-top:12px;background:#1d4ed8;color:#fff;'
+        'padding:9px 14px;border-radius:10px;font-weight:600;font-size:14px}'
+        'footer{max-width:820px;margin:26px auto 0;color:var(--mut);font-size:12px;text-align:center}'
+        '</style></head><body>'
+    )
+    body = (
+        '<header><h1>📍 ' + _esc(campaign) + '</h1>'
+        '<div class="meta">Generated ' + now + ' · ' + str(len(results)) + ' leads</div>'
+        '<div class="chips">'
+        '<span class="chip">🏢 <b>' + str(len(results)) + '</b> leads</span>'
+        '<span class="chip">📞 <b>' + str(n_phone) + '</b> with phone</span>'
+        '<span class="chip">📧 <b>' + str(n_email) + '</b> with email</span>'
+        '<span class="chip">🌐 <b>' + str(n_web) + '</b> with website</span>'
+        '</div></header><main>' + "".join(cards) + '</main>'
+        '<footer>Tap 📞 to call · 📧 to write · 📍 for directions · 🌐 to open their site.</footer>'
+        '</body></html>'
+    )
+    html_path.write_text(head + body, encoding="utf-8")
+    return html_path
+
+
 def find_job(data):
     chat_id = str(data.get("chat_id", ""))
     city = str(data.get("city", "")).strip()
@@ -768,7 +898,8 @@ def find_job(data):
         if r["maps_url"]:
             line += f"    🗺️ {r['maps_url']}\n"
         lines.append(line.rstrip())
-    report = "\n\n".join(lines)
+    report = (f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · "
+              f"{campaign}\n\n") + "\n\n".join(lines)
 
     exports_dir = BASE_DIR / "exports"
     exports_dir.mkdir(parents=True, exist_ok=True)
@@ -779,12 +910,24 @@ def find_job(data):
 
     print(f"  find job done: {len(results)} lead(s), sending report to {chat_id}")
     send_telegram(chat_id, report[:3900])
-    if len(report) > 3900:
+
+    # ── report files ──
+    # Both files are ALWAYS generated. REPORT_FORMAT (both|txt|html, default
+    # both) only controls which ones get sent to Telegram:
+    #   .txt  = the neat copy-paste report
+    #   .html = opens in any browser — tap a phone number to call it, an
+    #           email to write to it, an address to get directions, the
+    #           globe to open the business's own website.
+    html_path = write_find_html_report(results, campaign, txt_path,
+                                       sample_mode=sample_mode)
+    fmt = REPORT_FORMAT
+    if fmt in ("both", "txt"):
         send_telegram_document(chat_id, txt_path,
-                               caption=f"{len(results)} leads — full report")
-    else:
-        send_telegram_document(chat_id, txt_path,
-                               caption="Copy-paste report file")
+                               caption=f"📄 TXT report — {len(results)} leads")
+    if fmt in ("both", "html") and html_path:
+        send_telegram_document(chat_id, str(html_path),
+                               caption="🌐 HTML report — open it in your browser; "
+                                       "every detail is a clickable link")
 
 
 
