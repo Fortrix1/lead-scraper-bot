@@ -22,8 +22,20 @@ import fb_scraper
 BASE_DIR = Path(__file__).resolve().parent
 
 
+def _app_link(url):
+    """facebook.com profile URLs make the Facebook APP open a blank white
+    page on phones (the app mishandles www.facebook.com/<slug> web links).
+    m.facebook.com/<slug> is what the app expects — it opens the profile
+    directly, in the app, on iOS and Android. Desktop browsers simply
+    redirect it to www, so nothing breaks on PC."""
+    u = str(url or "")
+    u = u.replace("https://www.facebook.com", "https://m.facebook.com")
+    u = u.replace("https://facebook.com", "https://m.facebook.com")
+    return u
+
+
 def card(r, n):
-    lines = [f"{n}. {r.get('name') or '(no name)'}", f"   🔗 {r.get('url', '')}"]
+    lines = [f"{n}. {r.get('name') or '(no name)'}", f"   🔗 {_app_link(r.get('url', ''))}"]
     if r.get("location"):
         lines.append(f"   📍 {r['location']}")
     ago = r.get("last_post_days_ago")
@@ -97,8 +109,9 @@ def write_fb_reports(kept, out_dir, query_label, filters_txt):
         name = _esc(r.get("name") or "(no name)")
         url = str(r.get("url") or "")
         rows = []
-        if url:
-            rows.append('<a class="row" href="' + _esc(url) + '" target="_blank" rel="noopener">'
+        app_url = _app_link(url)
+        if app_url:
+            rows.append('<a class="row" href="' + _esc(app_url) + '" target="_blank" rel="noopener">'
                         '<span class="ico">📘</span><span>Facebook profile</span>'
                         '<span class="go">open ↗</span></a>')
         if r.get("location"):
@@ -136,7 +149,7 @@ def write_fb_reports(kept, out_dir, query_label, filters_txt):
             rows.append('<a class="row" href="tel:' + _esc(tel) + '">'
                         '<span class="ico">📱</span><span>' + _esc(str(r["phone"])) + '</span>'
                         '<span class="go">call ↗</span></a>')
-        head_link = ('<a href="' + _esc(url) + '" target="_blank" rel="noopener">' + name + '</a>') if url else name
+        head_link = ('<a href="' + _esc(_app_link(url)) + '" target="_blank" rel="noopener">' + name + '</a>') if url else name
         cards.append('<article class="card"><div class="top"><span class="num">#'
                      + str(n) + '</span><h2>' + head_link + '</h2></div>'
                      '<div class="rows">' + "".join(rows) + '</div></article>')
@@ -170,7 +183,7 @@ def write_fb_reports(kept, out_dir, query_label, filters_txt):
         '<header><h1>📘 ' + _esc(title) + '</h1>'
         '<div class="meta">Generated ' + when + ' · ' + str(len(kept)) + ' lead(s)</div></header>'
         '<main>' + "".join(cards) + '</main>'
-        '<footer>Tap any row to open it — profile, map, website, email or call.</footer>'
+        '<footer>Tap any row to open it — profile, map, website, email or call. Profile links use m.facebook.com so they open straight into the Facebook app on your phone.</footer>'
         '</body></html>'
     )
     html_path.write_text(head + body, encoding="utf-8")

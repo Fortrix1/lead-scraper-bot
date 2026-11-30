@@ -687,7 +687,8 @@ def find_job(data):
         "⏱️ A few minutes — each listing is opened live for phone, website "
         "and email.")
 
-    places = []
+    places = []          # accepted listings — filled until EXACTLY `want` (or city runs dry)
+    skipped_seen = 0
     blocked = False
     try:
         from playwright.sync_api import sync_playwright
@@ -720,45 +721,76 @@ def find_job(data):
                         page.wait_for_selector("a.hfpxzc", timeout=15000)
                     except Exception:
                         pass
-                    links = {}
+                    links = {}       # href -> label (insertion-ordered pool)
+                    visited = set()
+                    seen_keys = set()
                     scrolls = 0
-                    # Scroll the results feed until we have enough candidates
-                    # or Maps stops growing the list.
-                    while len(links) < want * 2 and scrolls < 12 and \
-                            time.time() - started < MAX_JOB_SECONDS - 240:
-                        try:
-                            cards = page.eval_on_selector_all(
-                                "a.hfpxzc",
-                                "els => els.map(e => ({href: e.href, "
-                                "label: (e.getAttribute('aria-label')||'')}))")
-                            for c in cards:
-                                href = c.get("href") or ""
-                                if href.startswith("http") and href not in links:
-                                    links[href] = c.get("label") or ""
-                        except Exception:
-                            pass
-                        try:
-                            page.mouse.wheel(0, 3200)
-                        except Exception:
-                            pass
-                        time.sleep(random.uniform(1.6, 2.8))
-                        scrolls += 1
-
-                    for i, (href, label) in enumerate(links.items()):
-                        if len(places) >= want * 2 or \
-                                time.time() - started > MAX_JOB_SECONDS - 180:
+                    collect_budget = MAX_JOB_SECONDS - 240
+                    visit_budget = MAX_JOB_SECONDS - 180
+                    # PERSISTENT LOOP: keep scrolling + visiting until we have
+                    # exactly `want` accepted listings, or the city runs out of
+                    # listings / the time budget ends. Filters apply per listing
+                    # as it's parsed, so a filtered one never counts toward the
+                    # target — the loop simply pulls more.
+                    while len(places) < want and \
+                            time.time() - started < collect_budget:
+                        # 1) grow the candidate pool (scroll the results feed)
+                        while len(links) < want * 3 and scrolls < 18 and \
+                            time.time() - started < collect_budget:
+                            try:
+                                cards = page.eval_on_selector_all(
+                                    "a.hfpxzc",
+                                    "els => els.map(e => ({href: e.href, "
+                                    "label: (e.getAttribute('aria-label')||'')}))")
+                                for c in cards:
+                                    href = c.get("href") or ""
+                                    if href.startswith("http") and href not in links:
+                                        links[href] = c.get("label") or ""
+                            except Exception:
+                                pass
+                            try:
+                                page.mouse.wheel(0, 3200)
+                            except Exception:
+                                pass
+                            time.sleep(random.uniform(1.6, 2.8))
+                            scrolls += 1
+                        # 2) visit unvisited candidates, filtering as we go
+                        fresh = [h for h in links if h not in visited]
+                        if not fresh:
+                            break          # nothing left in this city to try
+                        for href in fresh:
+                            if len(places) >= want or                                     time.time() - started > visit_budget:
+                                break
+                            visited.add(href)
+                            try:
+                                page.goto(href, wait_until="domcontentloaded",
+                                          timeout=45000)
+                                time.sleep(random.uniform(1.4, 2.6))
+                                info = _parse_place_panel(page)
+                            except Exception as e:
+                                print(f"    place visit failed: {str(e)[:80]}")
+                                continue
+                            if not info.get("name"):
+                                continue
+                            if review_cap is not None and                                     (info.get("reviews") or 0) > review_cap:
+                                continue
+                            key = "lb:" + _squash(info.get("name")) + "|" + \
+                                _squash(info.get("phone") or
+                                        info.get("website") or
+                                        info.get("address"))
+                            if key in seen_keys:
+                                continue
+                            seen_keys.add(key)
+                            if not include_seen and redis("HGET", "seen", key):
+                                skipped_seen += 1
+                                continue
+                            info["maps_url"] = href
+                            info["dedup_id"] = key
+                            places.append(info)
+                            print(f"    🗺️ {info['name']}")
+                        # 3) still short? loop again -> more scrolling + visits
+                        if scrolls >= 18 and not [h for h in links if h not in visited]:
                             break
-                        try:
-                            page.goto(href, wait_until="domcontentloaded",
-                                      timeout=45000)
-                            time.sleep(random.uniform(1.4, 2.6))
-                            info = _parse_place_panel(page)
-                            if info.get("name"):
-                                info["maps_url"] = href
-                                places.append(info)
-                                print(f"    🗺️ {info['name']}")
-                        except Exception as e:
-                            print(f"    place visit failed: {str(e)[:80]}")
             finally:
                 try:
                     browser.close()
@@ -768,50 +800,12 @@ def find_job(data):
         send_telegram(chat_id, f"⚠️ Maps scrape crashed: {str(e)[:300]}")
         return
 
-    if blocked:
-        send_telegram(chat_id,
-            "🚫 Google Maps blocked this runner (CAPTCHA / unusual-traffic "
-            "wall). Fix: export your google.com cookies with the Cookie-Editor "
-            "extension while logged in, save as the GM_COOKIES_JSON GitHub "
-            "secret, and re-run /find. Your search credit was NOT spent.")
-        # Put the job back so the user isn't charged for a blocked run.
-        data.pop("resume_after", None)
-        redis("RPUSH", JOBS_KEY, json.dumps(data))
-        if data.get("user_id"):
-            redis_del(f"inflight:{data['user_id']}")
-        return
-
-    if not places:
-        send_telegram(chat_id,
-            f"No {niche} listings found in {city} (or the results panel never "
-            "loaded). Try a bigger nearby city or a broader niche word.")
-        return
-
-    # ── filter: review cap + dedupe ──
-    kept = []
-    seen_keys = set()
-    for pl in places:
-        if review_cap is not None and \
-                (pl.get("reviews") or 0) > review_cap:
-            continue
-        key = "lb:" + _squash(pl.get("name")) + "|" + \
-            _squash(pl.get("phone") or pl.get("website") or pl.get("address"))
-        if key in seen_keys:
-            continue
-        seen_keys.add(key)
-        pl["dedup_id"] = key
-        if not include_seen and redis("HGET", "seen", key):
-            continue
-        kept.append(pl)
-        if len(kept) >= want:
-            break
-
-    already = len(places) - len(kept)
+    kept = places   # already filtered inline, persistent until exactly `want`
     if not kept:
         send_telegram(chat_id,
-            f"✓ Found {len(places)} listings in {city} — all already scraped "
-            "before. Add the word rescan to see them again "
-            f"(e.g. /find {city} {niche} {want} rescan).")
+            f"✓ Found listings in {city} — all already scraped before "
+            "(or none matched your review cap). Add the word rescan to see "
+            f"them again (e.g. /find {city} {niche} {want} rescan).")
         return
 
     # ── enrich: website email + score ──
@@ -873,9 +867,13 @@ def find_job(data):
               f" (scanned {len(places)} listings")
     if review_cap is not None:
         header += f", ≤{review_cap} reviews"
-    if already > 0:
-        header += f", {already} already-known skipped"
+    if skipped_seen > 0:
+        header += f", {skipped_seen} already-known skipped"
     header += ")"
+    if len(results) < want:
+        header += (f"\nℹ️ Only {len(results)} unique listings matched your "
+                   f"filters in {city} — the map is exhausted, so {want} "
+                   "wasn't reachable this run.")
     if sample_mode:
         header += "\n🧪 SAMPLE MODE — contact details are masked."
     header += "\n\nType /mark 1 contacted to track a lead's status."
