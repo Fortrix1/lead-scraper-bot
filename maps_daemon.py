@@ -473,6 +473,9 @@ def _parse_place_panel(page):
                 break
     except Exception as e:
         print(f"    place parse error: {e}")
+    for k in ("name", "address", "phone"):
+        if out.get(k):
+            out[k] = _clean_field(out[k])
     return out
 
 
@@ -513,6 +516,12 @@ def _website_email(url):
 
 def _squash(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
+
+
+def _clean_field(s):
+    """Strip private-use glyphs (Google Maps aria icons like U+Efe7) that
+    otherwise leak into reports as invisible junk right after the emoji."""
+    return re.sub(r"[-]", " ", str(s or "")).replace("‎", "").strip()
 
 
 def _mask_email(e):
@@ -800,6 +809,14 @@ def find_job(data):
         send_telegram(chat_id, f"⚠️ Maps scrape crashed: {str(e)[:300]}")
         return
 
+    if blocked:
+        send_telegram(chat_id,
+            "🚫 Google Maps blocked this run (unusual traffic / CAPTCHA) - "
+            "0 listings scraped. This is a Google block, not an empty city. "
+            "Wait ~30-60 min and try again; if it keeps happening, refresh "
+            "gm_cookies.json with a fresh Cookie-Editor export while logged in.")
+        return
+
     kept = places   # already filtered inline, persistent until exactly `want`
     if not kept:
         send_telegram(chat_id,
@@ -1033,12 +1050,17 @@ def handle_job(data):
     try:
         if jtype == "fbscrape":
             # FB logins live ONLY on the machine where `python fb_scraper.py
-            # login` was run - fb_state.json is gitignored and never reaches
-            # GitHub. Without that file on THIS machine the job must go back
-            # on the queue for the local PC daemon instead of being burned.
+            # login` was run. Even when an FB_STATE_JSON secret restores
+            # fb_state.json on a GitHub runner, every run there looks like a
+            # brand-new device to Facebook and gets the session killed - the
+            # recurring "no active login" bug. So GitHub ALWAYS hands FB jobs
+            # to a PC-only side queue (jobs:find:fb) that only a machine with
+            # a real fb_state.json drains. Opt back in explicitly with
+            # ALLOW_FB_ON_GITHUB=true if you really want FB jobs in the cloud.
             on_github = os.environ.get("GITHUB_ACTIONS") == "true"
             has_state = (BASE_DIR / "fb_state.json").exists()
-            if on_github and not has_state:
+            allow_fb_here = (not on_github) or os.environ.get("ALLOW_FB_ON_GITHUB") == "true"
+            if not (has_state and allow_fb_here):
                 now = int(time.time())
                 if not data.get("queued_at"):
                     data["queued_at"] = now
@@ -1050,21 +1072,29 @@ def handle_job(data):
                         "On the PC where you ran `python fb_scraper.py login`, "
                         "start the daemon (python maps_daemon.py), then send "
                         "the search again from the bot.")
-                    print("  fb job EXPIRED: no fb_state.json on any runner for 12h")
+                    print("  fb job EXPIRED: no PC with fb_state.json for 12h")
                     return
                 if not data.get("fb_deferred"):
                     data["fb_deferred"] = True
                     send_telegram(chat,
                         "⏳ Your Facebook search is waiting for your PC - this "
-                        "cloud runner has no Facebook login, so I handed the "
-                        "job back to the queue.\n\n"
+                        "cloud runner must not touch the FB login (it would "
+                        "kill the session), so I handed the job to the "
+                        "PC-only queue.\n\n"
                         "It starts automatically the moment the daemon runs on "
                         "the PC where you did `python fb_scraper.py login`. If "
                         "that PC is off, switch it on and run: python maps_daemon.py")
                 data.pop("resume_after", None)
-                redis("RPUSH", JOBS_KEY, json.dumps(data))
-                print("  fb job re-queued: no fb_state.json on this runner")
+                redis("RPUSH", "jobs:find:fb", json.dumps(data))
+                print("  fb job moved to the PC-only queue (jobs:find:fb)")
                 return
+        # Announce EXACTLY which job is starting BEFORE any job-specific
+        # message arrives - an older queued /find job must never look like
+        # the Facebook job the user just posted.
+        _chat = str(data.get("chat_id", ""))
+        if _chat and jtype:
+            send_telegram(_chat,
+                          f"▶️ Starting your {jtype} job ({data.get('job_id')}) now…")
         if jtype == "discovery":
             import web_discovery
             web_discovery.process_job(data)
@@ -1099,7 +1129,16 @@ def main():
     print(f"maps daemon starting — RUN_MODE={RUN_MODE}, "
           f"crtsh={CRTSH_BASE}")
     while True:
-        job_raw = redis("LPOP", JOBS_KEY)
+        job_raw = None
+        # Drain the PC-only FB queue first - but ONLY on a machine that
+        # actually holds an FB login (and on GitHub only when explicitly
+        # allowed), otherwise the job would just bounce straight back.
+        if (BASE_DIR / "fb_state.json").exists() and \
+                (os.environ.get("GITHUB_ACTIONS") != "true"
+                 or os.environ.get("ALLOW_FB_ON_GITHUB") == "true"):
+            job_raw = redis("LPOP", "jobs:find:fb")
+        if not job_raw:
+            job_raw = redis("LPOP", JOBS_KEY)
         if job_raw:
             try:
                 data = json.loads(job_raw)

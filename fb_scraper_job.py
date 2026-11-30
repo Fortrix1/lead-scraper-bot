@@ -12,7 +12,7 @@ session after 25 minutes of nothing. If the session is missing, expired, or
 Facebook is showing a checkpoint/2FA wall on it, the user gets an exact
 Telegram message telling them what to do — no more silent empty runs.
 """
-import asyncio, glob, html as htmlmod, json, os, subprocess, sys, time
+import asyncio, glob, html as htmlmod, json, os, socket, subprocess, sys, time
 from urllib.parse import quote_plus
 from pathlib import Path
 
@@ -81,7 +81,7 @@ def write_fb_reports(kept, out_dir, query_label, filters_txt):
     for n, r in enumerate(kept, 1):
         lines.append(bar)
         lines.append(f"{n}. {r.get('name') or '(no name)'}")
-        lines.append(f"   🔗 {r.get('url', '')}")
+        lines.append(f"   🔗 {_app_link(r.get('url', ''))}")
         if r.get("location"):
             lines.append(f"   📍 {r['location']}")
         ago = r.get("last_post_days_ago")
@@ -224,10 +224,12 @@ def process_job(data):
     print(f"  [fb] session pre-check: {status}")
 
     if status != "ok":
+        host = socket.gethostname()
+        where = f"(checked on machine: {host})"
         if status == "checkpoint":
             md.send_telegram(chat_id,
                 "🚧 Facebook is showing a verification / 2FA / CAPTCHA wall on the saved "
-                "session (this is the spinning Meta-logo page that never loads in an "
+                "session " + where + " (this is the spinning Meta-logo page that never loads in an "
                 "automated browser).\n\n"
                 "Fix it in your NORMAL browser — where the challenge actually renders:\n"
                 "1. Open facebook.com in your everyday browser (same account)\n"
@@ -239,11 +241,29 @@ def process_job(data):
             md.send_telegram(chat_id,
                 "⚠️ The saved Facebook session has no active login (the c_user/xs cookies "
                 "are missing or expired — probably saved while the verification page was "
-                "still spinning).\n\n" + _session_help() + "\n\nYour job was NOT run.")
+                "still spinning). " + where + "\n\n" + _session_help() + "\n\nYour job was NOT run.")
+        elif status == "error":
+            md.send_telegram(chat_id,
+                "⚠️ The session check could not complete " + where + " — the browser itself "
+                "failed to load facebook.com (display/headless/network problem on the daemon "
+                "PC), so this is NOT proof the session is dead.\n\n"
+                "On the daemon PC run:\n  python fb_scraper.py verify\n\n"
+                "to see the exact page. Your job was NOT run.")
         else:
             md.send_telegram(chat_id,
-                "⚠️ Couldn't validate the Facebook session (unexpected error). "
+                "⚠️ Couldn't validate the Facebook session (unexpected error) " + where + ". "
                 "On the daemon PC run:\n  python fb_scraper.py login\n\nYour job was NOT run.")
+        # Attach whatever the checker captured so "doesn't work" becomes
+        # "here is the exact page Facebook served".
+        dbg = BASE_DIR / "fb_debug"
+        for name, cap in (("verify.png", "Screenshot of what Facebook served"),
+                          ("verify.txt", "Session check report")):
+            p = dbg / name
+            if p.exists():
+                try:
+                    md.send_telegram_document(chat_id, str(p), caption=cap)
+                except Exception as e:
+                    print(f"  [fb] debug send failed ({name}): {e}")
         return
 
     ftype = "people" if data.get("ftype") == "people" else "pages"

@@ -1296,16 +1296,24 @@ function scoutSearchLabel(savedSearch, platform) {
     await redis('RPUSH', 'jobs:find', JSON.stringify(payload))
     if (!ownerRunning) {
       await redis('SET', `inflight:${userId}`, JSON.stringify({ job: payload.job_id, ts: Date.now() }), 'EX', String(2 * 60 * 60))
-      const { result: len } = await redis('LLEN', 'jobs:find')
-      const position = parseInt(len) || 1
-      if (position > 1) {
-        await send(chatId,
-          `🔎 You're #${position} in line (${position - 1} request${position - 1 === 1 ? '' : 's'} ahead of you${description ? ' — ' + description : ''}). ` +
-          `Only one search runs at a time so results stay accurate — I'll message you the moment yours starts.`)
-      } else {
-        await send(chatId, `🔎 You're next in line${description ? ' — ' + description : ''} — should start within a minute or two.`)
-      }
     }
+    // Queue visibility for EVERYONE (owner included): say exactly what was
+    // queued and which job types sit ahead of it — a stale /find job can
+    // never masquerade as the Facebook job you just posted again.
+    try {
+      const { result: queuedJobs } = await redis('LRANGE', 'jobs:find', 0, -1)
+      const qList = queuedJobs || []
+      const position = qList.length
+      const jobTypeOf = (j) => { try { const d = JSON.parse(j); return d.type || (d.city ? 'find (maps)' : 'job') } catch { return 'job' } }
+      const myType = payload.type || (payload.city ? 'find (maps)' : 'job')
+      if (position > 1) {
+        const ahead = qList.slice(0, -1).map(jobTypeOf)
+        const aheadTxt = ahead.length <= 4 ? ` — ahead of you: ${ahead.join(', ')}` : ` — ${ahead.length} jobs ahead of yours`
+        await send(chatId, `📥 Your ${myType} job is #${position} in line${aheadTxt}. One job runs at a time — I message you the moment EACH one starts.`)
+      } else {
+        await send(chatId, `📥 Your ${myType} job is next in line — starting within a minute or two.`)
+      }
+    } catch {}
     return true
   }
 
@@ -5756,6 +5764,18 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     q.pendingFindJob = null; q.pending = []; q.results = []; q.messages = []; q.wizard = null
     await saveUserQueue(userId, q)
     await redis('DEL', `wake:runs:${userId}`)   // /cancel also stops the auto-continue loop
+    await redis('DEL', `inflight:${userId}`)    // free the job slot too (this is what the fix doc already promised)
+    try {
+      const { result: allJobs } = await redis('LRANGE', 'jobs:find', 0, -1)
+      const mine = (allJobs || []).filter(j => { try { return String(JSON.parse(j).user_id || '') === String(userId) } catch { return false } })
+      if (mine.length) {
+        const mineSet = new Set(mine)
+        const rest = (allJobs || []).filter(j => !mineSet.has(j))
+        await redis('DEL', 'jobs:find')
+        if (rest.length) await redis('RPUSH', 'jobs:find', ...rest)
+        await send(chatId, `🗑 Also removed ${mine.length} of your queued job(s) from the shared queue.`)
+      }
+    } catch {}
     await unwatchUser(userId)
     await send(chatId, '🧹 Cleared. The bot is no longer waiting for anything — old scout results and pending batches were dropped. Auto-continue stopped too.')
     return res.status(200).send('OK')
@@ -6166,6 +6186,16 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
   }
 
   // ── /audit — view the command audit log ──
+  if (/^\/clearjobs(@\w+)?$/.test(text)) {
+    if (!isOwner) { await send(chatId, 'Owner only.'); return res.status(200).send('OK') }
+    const { result: nJobs } = await redis('LLEN', 'jobs:find')
+    const { result: nFb } = await redis('LLEN', 'jobs:find:fb')
+    await redis('DEL', 'jobs:find')
+    await redis('DEL', 'jobs:find:fb')
+    await send(chatId, `🗑 Cleared the job queues: ${parseInt(nJobs) || 0} main job(s) + ${parseInt(nFb) || 0} PC-only FB job(s) removed. Stale jobs from the broken-token era are gone; new jobs queue normally.`)
+    return res.status(200).send('OK')
+  }
+
   if (text === '/audit') {
     const { result: entries } = await redis('LRANGE', 'audit:commands', 0, 49)
     if (!entries || !entries.length) {
@@ -6744,6 +6774,5 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     await releaseLock(userId)
   }
 }
-
 
 

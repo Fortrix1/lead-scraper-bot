@@ -189,14 +189,23 @@ def _dump_debug(page, status, url, title, cookie_names):
 
 
 async def _verify_once(debug=False):
-    """Single verification pass. Returns 'ok' | 'checkpoint' | 'not_logged_in'."""
+    """Single verification pass. Returns 'ok' | 'checkpoint' | 'not_logged_in'
+    | 'error'. 'error' means the BROWSER itself could not complete the check
+    (launch/display/network) - it is NOT proof the session is dead, and must
+    never be reported as "no active login"."""
     try:
         async with async_playwright() as p:
             browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
             page = await ctx.new_page()
             try:
-                await page.goto("https://www.facebook.com/",
-                                wait_until="domcontentloaded", timeout=60000)
+                try:
+                    await page.goto("https://www.facebook.com/",
+                                    wait_until="domcontentloaded", timeout=60000)
+                except Exception as e:
+                    # Navigation failure (network/display/timeout) - the page
+                    # never loaded, so no verdict about the session is possible.
+                    print(f"  verify: page load failed: {str(e)[:120]}")
+                    return "error"
                 await dismiss_overlays(page)
                 await page.wait_for_timeout(5000)
                 url = page.url.lower()
@@ -225,8 +234,11 @@ async def _verify_once(debug=False):
                     await browser.close()
                 except Exception:
                     pass
-    except Exception:
-        return "not_logged_in"
+    except Exception as e:
+        # Browser could not even launch (no display, missing Chromium...) -
+        # say so instead of pretending Facebook rejected the login.
+        print(f"  verify: browser failed: {str(e)[:120]}")
+        return "error"
 
 
 async def verify_session_report(debug=False):
@@ -256,6 +268,11 @@ async def verify_detailed():
     elif status == "checkpoint":
         console.print("[yellow]⚠️ CHECKPOINT — Facebook wants verification on this session.[/yellow]")
         console.print(f"[yellow]   See {DEBUG_DIR}\\verify.png to see the exact page.[/yellow]")
+    elif status == "error":
+        console.print("[red]❌ CHECK FAILED — the browser itself could not complete the page load.[/red]")
+        console.print("[red]   This is a machine/display/network problem on THIS computer, NOT a dead[/red]")
+        console.print("[red]   Facebook session. Fix the browser/display first, then re-run.[/red]")
+        return
     else:
         console.print("[red]❌ NOT LOGGED IN — Facebook cleared c_user/xs during the page load.[/red]")
         console.print(f"[red]   Debug artifacts: {DEBUG_DIR}\\ (verify.png / verify.html / verify.txt)[/red]")
