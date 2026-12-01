@@ -224,8 +224,15 @@ def process_job(data):
     print(f"  [fb] session pre-check: {status}")
 
     if status != "ok":
+        on_github = os.environ.get("GITHUB_ACTIONS") == "true"
         host = socket.gethostname()
-        where = f"(checked on machine: {host})"
+        where = f"(checked on: {'GitHub cloud' if on_github else host})"
+        cloud_hint = ("\n\n☁️ This check ran on GitHub's cloud — its IP is a new device to "
+                      "Facebook and sessions often get killed there. Most reliable: switch the "
+                      "bot's FB menu to 🖥 My PC mode; or re-export fresh cookies on your PC "
+                      "(`python fb_scraper.py login --cookies cookies.json`), re-run "
+                      "`python fb_scraper.py verify`, and update the FB_STATE_JSON secret.") \
+                     if on_github else ""
         if status == "checkpoint":
             md.send_telegram(chat_id,
                 "🚧 Facebook is showing a verification / 2FA / CAPTCHA wall on the saved "
@@ -236,19 +243,19 @@ def process_job(data):
                 "2. Complete the verification/2FA there once\n"
                 "3. Re-export cookies (Cookie-Editor) and on the daemon PC run:\n"
                 "   python fb_scraper.py login --cookies cookies.json\n\n"
-                "Your job was NOT run, so nothing was wasted.")
+                "Your job was NOT run, so nothing was wasted." + cloud_hint)
         elif status == "not_logged_in":
             md.send_telegram(chat_id,
                 "⚠️ The saved Facebook session has no active login (the c_user/xs cookies "
                 "are missing or expired — probably saved while the verification page was "
-                "still spinning). " + where + "\n\n" + _session_help() + "\n\nYour job was NOT run.")
+                "still spinning). " + where + "\n\n" + _session_help() + "\n\nYour job was NOT run." + cloud_hint)
         elif status == "error":
             md.send_telegram(chat_id,
                 "⚠️ The session check could not complete " + where + " — the browser itself "
                 "failed to load facebook.com (display/headless/network problem on the daemon "
                 "PC), so this is NOT proof the session is dead.\n\n"
                 "On the daemon PC run:\n  python fb_scraper.py verify\n\n"
-                "to see the exact page. Your job was NOT run.")
+                "to see the exact page. Your job was NOT run." + cloud_hint)
         else:
             md.send_telegram(chat_id,
                 "⚠️ Couldn't validate the Facebook session (unexpected error) " + where + ". "
@@ -292,9 +299,11 @@ def process_job(data):
     if data.get("active_until"):  filters.append(f"posted until {data['active_until']}")
     ftxt = f" [{', '.join(filters)}]" if filters else ""
 
+    on_github = os.environ.get("GITHUB_ACTIONS") == "true"
+    where = ("☁️ GitHub cloud" if on_github else f"🖥 this PC ({socket.gethostname()})")
     md.send_telegram(chat_id,
-        f"📘 Facebook search started: {ftype} \"{data.get('query', '')}\"{ftxt} — "
-        "this drives a real browser on the daemon PC and visits each profile live. A few minutes...")
+        f"📘 Facebook search started ({where}): {ftype} \"{data.get('query', '')}\"{ftxt} — "
+        "this drives a real browser and visits each profile live. A few minutes...")
 
     before = set(glob.glob(str(out / "results_*.json")))
     print(f"  [fb] launching: {' '.join(cmd)}")

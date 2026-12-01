@@ -148,10 +148,17 @@ def cookie_editor_to_playwright(raw):
 
 
 async def _launch_browser(p, prefer_headed=True):
-    """Launch Chromium headed when possible (looks like a real user session,
-    which stops Facebook device-checkpointing the login), headless only as a
-    fallback when there is genuinely no display."""
+    """Launch headed when possible (looks like a real user session, which
+    stops Facebook device-checkpointing the login). Tries REAL Google Chrome
+    first — it renders 'I'm not a robot' / 2FA challenges properly and looks
+    like the user's everyday device; falls back to bundled Chromium, then to
+    headless only when there is genuinely no display."""
     if prefer_headed:
+        try:
+            return await p.chromium.launch(channel="chrome", headless=False,
+                                           args=STEALTH_ARGS)
+        except Exception as e:
+            print(f"  Google Chrome not usable ({str(e)[:70]}) — trying bundled Chromium")
         try:
             return await p.chromium.launch(headless=False, args=STEALTH_ARGS)
         except Exception:
@@ -265,6 +272,12 @@ async def verify_detailed():
     status = await verify_session_report(debug=True)
     if status == "ok":
         console.print("[green]✅ SESSION OK — login cookies survived a real page load.[/green]")
+        console.print("[dim]   Cloud mode (GitHub Actions): copy this file's content into the[/dim]")
+        console.print("[dim]   repo secret FB_STATE_JSON  (Windows: type fb_state.json prints it)[/dim]")
+        console.print("[dim]   and set the secret ALLOW_FB_ON_GITHUB = true.[/dim]")
+        console.print("[dim]   ⚠️ GitHub's IP is a NEW device to Facebook — it can still get[/dim]")
+        console.print("[dim]   challenged there; PC mode is the safest. Re-run this verify after[/dim]")
+        console.print("[dim]   any cookie refresh.[/dim]")
     elif status == "checkpoint":
         console.print("[yellow]⚠️ CHECKPOINT — Facebook wants verification on this session.[/yellow]")
         console.print(f"[yellow]   See {DEBUG_DIR}\\verify.png to see the exact page.[/yellow]")
@@ -360,12 +373,13 @@ async def login(cookies_file=None):
         page = await ctx.new_page()
         await page.goto("https://www.facebook.com/login",
                         wait_until="domcontentloaded", timeout=60000)
-        console.print("[yellow]A browser window just opened. Then:[/yellow]")
+        console.print("[yellow]A Chrome window just opened (your real Chrome if installed).[/yellow]")
         console.print("[yellow]  1. Log in to Facebook IN THAT WINDOW.[/yellow]")
-        console.print("[yellow]  2. If Facebook shows a verification / CAPTCHA /[/yellow]")
-        console.print("[yellow]     2FA challenge, COMPLETE it in the window — wait[/yellow]")
-        console.print("[yellow]     until your News Feed (home page) is fully loaded.[/yellow]")
-        console.print("[yellow]  3. ONLY THEN press ENTER here.[/yellow]")
+        console.print("[yellow]  2. If Facebook shows 'I'm not a robot' / verification /[/yellow]")
+        console.print("[yellow]     2FA, COMPLETE it in that same window — those challenges[/yellow]")
+        console.print("[yellow]     usually do NOT render in an automated browser.[/yellow]")
+        console.print("[yellow]  3. Wait until your News Feed (home page) is FULLY loaded,[/yellow]")
+        console.print("[yellow]     then press ENTER here.[/yellow]")
 
         saved = False
         for attempt in range(3):

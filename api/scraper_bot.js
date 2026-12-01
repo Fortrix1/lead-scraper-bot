@@ -2346,6 +2346,16 @@ function scoutSearchLabel(savedSearch, platform) {
     ]]
   }
 
+  // Per-user FB run mode — 'pc' (default: runs on the user's own computer,
+  // safest for the FB login) or 'cloud' (GitHub Actions, needs the
+  // FB_STATE_JSON secret + ALLOW_FB_ON_GITHUB=true).
+  async function getFbRunOn(userId) {
+    try {
+      const { result } = await redis('GET', `fb:runon:${userId}`)
+      return result === 'cloud' ? 'cloud' : 'pc'
+    } catch { return 'pc' }
+  }
+
   // Per-user AI Hunter filter mode — 'business' (default) drops developer
   // portfolios/demos/side projects; 'all' shows everything, tagged.
   async function getHuntMode(userId) {
@@ -4385,6 +4395,32 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     return { text, kb }
   }
 
+  async function buildFbScreen(userId) {
+    const runon = await getFbRunOn(userId)
+    const modeBlock = runon === 'cloud'
+      ? `<b>☁️ Cloud mode ON</b> — runs on GitHub Actions, your PC can be off.\n` +
+        `One-time setup:\n` +
+        `1️⃣ On your PC: <code>python fb_scraper.py verify</code> — when it prints ✅ SESSION OK, copy the whole fb_state.json into the repo secret <code>FB_STATE_JSON</code> (Windows: <code>type fb_state.json</code> prints it)\n` +
+        `2️⃣ Secret <code>ALLOW_FB_ON_GITHUB</code> = <code>true</code>\n` +
+        `⚠️ GitHub's IP is a new device to Facebook — the session can get challenged there. If a search says the session died: re-export cookies on your PC, update the secret — or use 🖥 My PC mode.`
+      : `<b>🖥 PC mode ON</b> — runs on YOUR computer (safest for the login).\n` +
+        `• The PC must be ON with the daemon running: <code>python maps_daemon.py</code>\n` +
+        `• First time only — log in: <code>python fb_scraper.py login</code>. A Chrome window opens: type your email + password, complete any "I'm not a robot" / 2FA IN THAT WINDOW, wait until the News Feed is fully loaded, then press ENTER in the terminal.\n` +
+        `• Jobs start within ~2 min while the daemon is running.`
+    return {
+      text:
+        `<b>📘 Facebook Search</b>\n\n` +
+        `Find people or pages on Facebook, filtered by country, account age and <b>recent activity</b> — only profiles that posted within the window you pick (undated profiles are kept, tagged).\n\n` +
+        `<b>Where should it run?</b>\n\n` + modeBlock,
+      kb: [
+        [B('👤 Find people', 'fb:start:people'), B('📄 Find pages', 'fb:start:pages')],
+        [B(runon === 'cloud' ? '☁️ Cloud ✅' : '☁️ Run in cloud (PC can be off)', 'fbmode:cloud'),
+         B(runon === 'pc' ? '🖥 My PC ✅' : '🖥 Run on my PC', 'fbmode:pc')],
+        [B('⬅️ Back', 'menu:main'), B('🏠 Main menu', 'menu:main')]
+      ]
+    }
+  }
+
   async function buildGiftsScreen(userId) {
     const open = (await openGiftList()).filter(g => !giftDismissed(g, userId))
     if (!open.length) {
@@ -4548,6 +4584,10 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         else if (screenName === 'admingifts') await pushScreen(cbChat, cbMsg, await buildGiftAdminScreen())
         else if (screenName === 'stats') await pushScreen(cbChat, cbMsg, await buildStatsScreen())
         else await pushScreen(cbChat, cbMsg, adminCommandsScreen())
+        return res.status(200).send('OK')
+      }
+      if (screenName === 'fb') {
+        await pushScreen(cbChat, cbMsg, await buildFbScreen(actorId))
         return res.status(200).send('OK')
       }
       await showScreen(cbChat, cbMsg, screenName, isOwner, hasAccess)
@@ -5013,6 +5053,14 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         return res.status(200).send('OK')
       }
 
+      if (data === 'fbmode:cloud' || data === 'fbmode:pc') {
+        await redis('SET', `fb:runon:${cbUserId}`, data === 'fbmode:cloud' ? 'cloud' : 'pc', 'EX', 2592000)
+        try {
+          await pushScreen(cbChatId, body.callback_query.message.message_id, await buildFbScreen(cbUserId))
+        } catch { await send(cbChatId, (await buildFbScreen(cbUserId)).text) }
+        return res.status(200).send('OK')
+      }
+
       if (data.startsWith('fb:start:')) {
         if (!(await gateOwnerSession(cbChatId, cbUserId, '/fb', ''))) return res.status(200).send('OK')
         const wq = await getUserQueue(cbUserId)
@@ -5053,17 +5101,18 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         const w = wq.wizard
         wq.wizard = null
         await saveUserQueue(cbUserId, wq)
+        const runon = await getFbRunOn(cbUserId)
         const payload = { type: 'fbscrape', chat_id: cbChatId, query: w.query, ftype: w.ftype,
                           country: w.country || '', min_age_years: w.min_age_years || 0,
                           active_within: w.active_within || 0,
                           active_from: w.active_from || '', active_until: w.active_until || '',
-                          max, job_id: `fb-${Date.now()}` }
+                          runon, max, job_id: `fb-${Date.now()}` }
         const label = `${w.ftype} "${w.query}"`
         const queued = await queueJob(cbChatId, cbUserId, payload, label)
         if (!queued) return res.status(200).send('OK')
         const dispatched = await triggerGithubWorkflow()
-        await send(cbChatId, `✅ Facebook job posted: ${label} (max ${max}). ` +
-          (dispatched ? '⚡ Starting now.' : '⏳ Queued — starts on the next daemon pass.') + ' Results land here.')
+        await send(cbChatId, `✅ Facebook job posted: ${label} (max ${max}, ${runon === 'cloud' ? '☁️ cloud' : '🖥 your PC'}). ` +
+          (dispatched ? '⚡ Dispatch sent.' : '⏳ Queued.') + ' Results land here.')
         return res.status(200).send('OK')
       }
 

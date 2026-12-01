@@ -128,5 +128,9 @@ jobs:
           CRTSH_RELAY_URL: ${{ secrets.CRTSH_RELAY_URL }}
           COMPANIES_HOUSE_API_KEY: ${{ secrets.COMPANIES_HOUSE_API_KEY }}
           GOOGLE_COOKIES_JSON: ${{ secrets.GOOGLE_COOKIES_JSON }}
+          # Set the repo secret ALLOW_FB_ON_GITHUB = true ONLY if you want FB
+          # jobs to actually run on GitHub's cloud (default: they wait for
+          # your PC, because cloud IPs get FB sessions killed).
+          ALLOW_FB_ON_GITHUB: ${{ secrets.ALLOW_FB_ON_GITHUB }}
           RUN_MODE: once
         run: xvfb-run --auto-servernum python3 maps_daemon.py

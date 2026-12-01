@@ -50,6 +50,19 @@ RUN_MODE = os.environ.get("RUN_MODE", "once").lower()
 GM_COOKIES_PATH = os.environ.get("GM_COOKIES_PATH", str(BASE_DIR / "gm_cookies.json"))
 LOOP_SECONDS = int(os.environ.get("DAEMON_LOOP_SECONDS", "120"))
 MAX_JOB_SECONDS = int(os.environ.get("DAEMON_MAX_JOB_SECONDS", str(23 * 60)))
+# Whole-runner budget: after finishing a job, the daemon immediately starts
+# the NEXT queued job if enough budget remains (one Actions pass used to run
+# exactly ONE job - that was the "big delay before my job" the user hit).
+RUN_BUDGET_SECONDS = int(os.environ.get("DAEMON_RUN_BUDGET_SECONDS", str(26 * 60)))
+RUN_DEADLINE = None
+
+
+def _job_budget(started):
+    """Per-job time cap, squeezed by the whole-runner deadline."""
+    cap = MAX_JOB_SECONDS
+    if RUN_DEADLINE is not None:
+        cap = min(cap, max(90, int(RUN_DEADLINE - started)))
+    return cap
 
 JOBS_KEY = "jobs:find"
 FRESH_CONFIG_KEY = "fresh:config"
@@ -697,6 +710,7 @@ def find_job(data):
         "and email.")
 
     places = []          # accepted listings — filled until EXACTLY `want` (or city runs dry)
+    seen_places = []     # parsed-but-already-known listings — auto-filled if the map runs dry
     skipped_seen = 0
     blocked = False
     try:
@@ -734,8 +748,8 @@ def find_job(data):
                     visited = set()
                     seen_keys = set()
                     scrolls = 0
-                    collect_budget = MAX_JOB_SECONDS - 240
-                    visit_budget = MAX_JOB_SECONDS - 180
+                    collect_budget = _job_budget(started) - 240
+                    visit_budget = _job_budget(started) - 180
                     # PERSISTENT LOOP: keep scrolling + visiting until we have
                     # exactly `want` accepted listings, or the city runs out of
                     # listings / the time budget ends. Filters apply per listing
@@ -744,7 +758,7 @@ def find_job(data):
                     while len(places) < want and \
                             time.time() - started < collect_budget:
                         # 1) grow the candidate pool (scroll the results feed)
-                        while len(links) < want * 3 and scrolls < 18 and \
+                        while len(links) < want * 8 and scrolls < 40 and \
                             time.time() - started < collect_budget:
                             try:
                                 cards = page.eval_on_selector_all(
@@ -792,13 +806,14 @@ def find_job(data):
                             seen_keys.add(key)
                             if not include_seen and redis("HGET", "seen", key):
                                 skipped_seen += 1
+                                seen_places.append(info)   # kept for auto-fill
                                 continue
                             info["maps_url"] = href
                             info["dedup_id"] = key
                             places.append(info)
                             print(f"    🗺️ {info['name']}")
                         # 3) still short? loop again -> more scrolling + visits
-                        if scrolls >= 18 and not [h for h in links if h not in visited]:
+                        if scrolls >= 40 and not [h for h in links if h not in visited]:
                             break
             finally:
                 try:
@@ -817,6 +832,17 @@ def find_job(data):
             "gm_cookies.json with a fresh Cookie-Editor export while logged in.")
         return
 
+    # Persistent promise: "ask 10 -> get 10". If the map ran dry because
+    # everything left was already known, top up from the parsed seen listings
+    # (clearly tagged in the report) instead of delivering 1 of 10.
+    if not include_seen and len(places) < want and seen_places:
+        need = want - len(places)
+        for b in seen_places[:need]:
+            b["seen_before"] = True
+            places.append(b)
+        print(f"  find: map dry - auto-including {min(need, len(seen_places))} "
+              f"previously-seen listing(s) to reach {want}")
+
     kept = places   # already filtered inline, persistent until exactly `want`
     if not kept:
         send_telegram(chat_id,
@@ -828,7 +854,7 @@ def find_job(data):
     # ── enrich: website email + score ──
     results = []
     for pl in kept:
-        if time.time() - started > MAX_JOB_SECONDS - 60:
+        if time.time() - started > _job_budget(started) - 60:
             break
         email = _website_email(pl.get("website")) if pl.get("website") else ""
         score = 0
@@ -856,6 +882,7 @@ def find_job(data):
             "maps_url": pl.get("maps_url", ""),
             "score": score,
             "dedup_id": pl["dedup_id"],
+            "seen_before": bool(pl.get("seen_before")),
         }
         results.append(rec)
         redis("HSET", "seen", pl["dedup_id"],
@@ -887,7 +914,12 @@ def find_job(data):
     if skipped_seen > 0:
         header += f", {skipped_seen} already-known skipped"
     header += ")"
-    if len(results) < want:
+    n_backfill = sum(1 for r in results if r.get("seen_before"))
+    if n_backfill:
+        header += (f"\n🔁 The map ran dry — {n_backfill} listing(s) you already "
+                   f"had were auto-included (tagged 🔁) so you get your {want}. "
+                   "Add the word rescan next time to include them by default.")
+    elif len(results) < want:
         header += (f"\nℹ️ Only {len(results)} unique listings matched your "
                    f"filters in {city} — the map is exhausted, so {want} "
                    "wasn't reachable this run.")
@@ -912,6 +944,8 @@ def find_job(data):
             line += f"    📧 {email}\n"
         if r["maps_url"]:
             line += f"    🗺️ {r['maps_url']}\n"
+        if r.get("seen_before"):
+            line += "    🔁 seen before — auto-included (map exhausted)\n"
         lines.append(line.rstrip())
     report = (f"Generated {datetime.now().strftime('%Y-%m-%d %H:%M')} · "
               f"{campaign}\n\n") + "\n\n".join(lines)
@@ -1044,49 +1078,82 @@ def fresh_tick():
 # Job dispatch
 # ------------------------------------------------------------------
 
+def _defer_fb_job(data, target_key, reason):
+    """Hand an FB job to a queue this machine is not allowed to run.
+    Returns True when the job EXPIRED (12h) and was dropped."""
+    now = int(time.time())
+    if not data.get("queued_at"):
+        data["queued_at"] = now
+    chat = str(data.get("chat_id", ""))
+    if now - int(data.get("queued_at") or now) > 12 * 3600:
+        send_telegram(chat,
+            "⚠️ Your Facebook search expired: no machine able to run it "
+            "picked it up within 12 hours.\n\n"
+            "For PC mode: keep the PC on with `python maps_daemon.py` "
+            "running. For cloud mode: check the FB_STATE_JSON secret and "
+            "ALLOW_FB_ON_GITHUB, then send the search again.")
+        print(f"  fb job EXPIRED after 12h ({reason})")
+        return True
+    data.pop("resume_after", None)
+    redis("RPUSH", target_key, json.dumps(data))
+    return False
+
+
 def handle_job(data):
     jtype = str(data.get("type") or ("find" if data.get("city") else "")).lower()
     uid = str(data.get("user_id") or "")
     try:
         if jtype == "fbscrape":
-            # FB logins live ONLY on the machine where `python fb_scraper.py
-            # login` was run. Even when an FB_STATE_JSON secret restores
-            # fb_state.json on a GitHub runner, every run there looks like a
-            # brand-new device to Facebook and gets the session killed - the
-            # recurring "no active login" bug. So GitHub ALWAYS hands FB jobs
-            # to a PC-only side queue (jobs:find:fb) that only a machine with
-            # a real fb_state.json drains. Opt back in explicitly with
-            # ALLOW_FB_ON_GITHUB=true if you really want FB jobs in the cloud.
+            # Two run modes, chosen per user in the bot:
+            #   pc    (default) - runs on the user's own PC (real fb_state.json).
+            #                     GitHub must never touch it: every cloud run
+            #                     looks like a brand-new device to Facebook and
+            #                     gets the session killed.
+            #   cloud           - runs wherever FB_STATE_JSON + a live session
+            #                     exist (GitHub Actions needs ALLOW_FB_ON_GITHUB=true
+            #                     because cloud IPs get challenged more often).
+            runon = str(data.get("runon") or "pc").lower()
             on_github = os.environ.get("GITHUB_ACTIONS") == "true"
             has_state = (BASE_DIR / "fb_state.json").exists()
-            allow_fb_here = (not on_github) or os.environ.get("ALLOW_FB_ON_GITHUB") == "true"
-            if not (has_state and allow_fb_here):
-                now = int(time.time())
-                if not data.get("queued_at"):
-                    data["queued_at"] = now
-                chat = str(data.get("chat_id", ""))
-                if now - int(data.get("queued_at") or now) > 12 * 3600:
-                    send_telegram(chat,
-                        "⚠️ Your Facebook search expired: no machine with a "
-                        "Facebook login picked it up within 12 hours.\n\n"
-                        "On the PC where you ran `python fb_scraper.py login`, "
-                        "start the daemon (python maps_daemon.py), then send "
-                        "the search again from the bot.")
-                    print("  fb job EXPIRED: no PC with fb_state.json for 12h")
+            cloud_ok_here = has_state and (
+                os.environ.get("ALLOW_FB_ON_GITHUB") == "true" or not on_github)
+
+            if runon == "pc":
+                if on_github or not has_state:
+                    if not _defer_fb_job(data, "jobs:find:fb", "pc-mode"):
+                        if not data.get("fb_deferred"):
+                            data["fb_deferred"] = True
+                            send_telegram(str(data.get("chat_id", "")),
+                                "⏳ Your Facebook search is queued for your PC.\n\n"
+                                "It starts automatically the moment the daemon runs "
+                                "on the PC where you did `python fb_scraper.py login` "
+                                "(keep that PC on: python maps_daemon.py). First time "
+                                "there? Run `python fb_scraper.py login` - a Chrome "
+                                "window opens, log in, solve any 'I'm not a robot' in "
+                                "that window, press ENTER when the News Feed is up.")
+                    print("  fb job moved to the PC-only queue (jobs:find:fb)")
                     return
+                # PC with a live session -> falls through and runs here.
+
+            if runon == "cloud" and not cloud_ok_here:
+                # Keep the job warm in the main queue; re-check every ~10 min.
+                missing = []
+                if not has_state:
+                    missing.append("the FB_STATE_JSON secret (your PC's fb_state.json)")
+                if on_github and os.environ.get("ALLOW_FB_ON_GITHUB") != "true":
+                    missing.append("ALLOW_FB_ON_GITHUB=true")
                 if not data.get("fb_deferred"):
                     data["fb_deferred"] = True
-                    send_telegram(chat,
-                        "⏳ Your Facebook search is waiting for your PC - this "
-                        "cloud runner must not touch the FB login (it would "
-                        "kill the session), so I handed the job to the "
-                        "PC-only queue.\n\n"
-                        "It starts automatically the moment the daemon runs on "
-                        "the PC where you did `python fb_scraper.py login`. If "
-                        "that PC is off, switch it on and run: python maps_daemon.py")
-                data.pop("resume_after", None)
-                redis("RPUSH", "jobs:find:fb", json.dumps(data))
-                print("  fb job moved to the PC-only queue (jobs:find:fb)")
+                    send_telegram(str(data.get("chat_id", "")),
+                        "☁️ Cloud Facebook isn't ready on this runner yet — missing: "
+                        + " and ".join(missing) + ".\n\n"
+                        "The job stays warm and runs automatically once it's set up. "
+                        "On your PC: `python fb_scraper.py verify` → when it prints "
+                        "✅ SESSION OK, paste fb_state.json into the FB_STATE_JSON "
+                        "secret and set ALLOW_FB_ON_GITHUB=true.")
+                data["resume_after"] = int(time.time()) + 600
+                redis("RPUSH", JOBS_KEY, json.dumps(data))
+                print("  fb cloud job not runnable here - re-armed for +10 min")
                 return
         # Announce EXACTLY which job is starting BEFORE any job-specific
         # message arrives - an older queued /find job must never look like
@@ -1117,7 +1184,48 @@ def handle_job(data):
 # Main loop
 # ------------------------------------------------------------------
 
+def _pop_next_job():
+    """Pop the next runnable job (dict) or return None.
+    Order: PC-only FB queue first (only machines holding a real fb_state.json
+    may drain it), then the main queue. FB jobs that were re-armed with a
+    resume_after timestamp are put back untouched and treated as "nothing to
+    do right now" so we never busy-loop on a job that isn't due yet."""
+    has_state = (BASE_DIR / "fb_state.json").exists()
+    fb_allowed_here = has_state and (
+        os.environ.get("ALLOW_FB_ON_GITHUB") == "true"
+        or os.environ.get("GITHUB_ACTIONS") != "true")
+    if fb_allowed_here:
+        raw = redis("LPOP", "jobs:find:fb")
+        if raw:
+            try:
+                d = json.loads(raw)
+                due = int(d.get("resume_after") or 0)
+                if due and time.time() < due:
+                    redis("RPUSH", "jobs:find:fb", raw)
+                    return None
+                return d
+            except Exception:
+                print("  skipped unparseable FB job payload")
+    raw = redis("LPOP", JOBS_KEY)
+    if not raw:
+        return None
+    try:
+        d = json.loads(raw)
+    except Exception:
+        print("  skipped unparseable job payload")
+        return None
+    if not isinstance(d, dict):
+        return None
+    if str(d.get("type") or "").lower() == "fbscrape":
+        due = int(d.get("resume_after") or 0)
+        if due and time.time() < due:
+            redis("RPUSH", JOBS_KEY, raw)
+            return None
+    return d
+
+
 def main():
+    global RUN_DEADLINE
     if not REDIS_URL or not REDIS_TOKEN:
         print("UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN missing")
         sys.exit(1)
@@ -1129,36 +1237,34 @@ def main():
     print(f"maps daemon starting — RUN_MODE={RUN_MODE}, "
           f"crtsh={CRTSH_BASE}")
     while True:
-        job_raw = None
-        # Drain the PC-only FB queue first - but ONLY on a machine that
-        # actually holds an FB login (and on GitHub only when explicitly
-        # allowed), otherwise the job would just bounce straight back.
-        if (BASE_DIR / "fb_state.json").exists() and \
-                (os.environ.get("GITHUB_ACTIONS") != "true"
-                 or os.environ.get("ALLOW_FB_ON_GITHUB") == "true"):
-            job_raw = redis("LPOP", "jobs:find:fb")
-        if not job_raw:
-            job_raw = redis("LPOP", JOBS_KEY)
-        if job_raw:
+        RUN_DEADLINE = time.time() + RUN_BUDGET_SECONDS
+        did_any_job = False
+        # Keep draining jobs for as long as the runner budget lasts — this is
+        # what removes the "I posted X but something else ran first and mine
+        # waited 10+ minutes" delay.
+        while True:
+            data = _pop_next_job()
+            if data is None:
+                break
+            did_any_job = True
+            print(f"job {data.get('job_id')} ({data.get('type')}) starting")
             try:
-                data = json.loads(job_raw)
-            except Exception:
-                data = None
-            if isinstance(data, dict):
-                print(f"job {data.get('job_id')} ({data.get('type')}) starting")
-                try:
-                    handle_job(data)
-                    print(f"job {data.get('job_id')} finished")
-                except Exception as e:
-                    print(f"job crashed: {e}")
-                    send_telegram(str(data.get("chat_id", "")),
-                                  f"⚠️ Job {data.get('job_id')} crashed: "
-                                  f"{str(e)[:300]}")
-                    if data.get("user_id"):
-                        redis_del(f"inflight:{data['user_id']}")
-            else:
-                print("  skipped unparseable job payload")
-        else:
+                handle_job(data)
+                print(f"job {data.get('job_id')} finished")
+            except Exception as e:
+                print(f"job crashed: {e}")
+                send_telegram(str(data.get("chat_id", "")),
+                              f"⚠️ Job {data.get('job_id')} crashed: "
+                              f"{str(e)[:300]}")
+                if data.get("user_id"):
+                    redis_del(f"inflight:{data['user_id']}")
+            if RUN_MODE == "loop":
+                break          # loop mode: one job per wake, then sleep
+            if time.time() > RUN_DEADLINE - 180:
+                print("  runner budget almost up — leaving the rest of the "
+                      "queue for the next pass")
+                break
+        if not did_any_job:
             fresh_tick()
         if RUN_MODE == "once":
             break
