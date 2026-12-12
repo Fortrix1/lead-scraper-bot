@@ -894,12 +894,19 @@ def find_job(data):
                             if key in seen_keys:
                                 continue
                             seen_keys.add(key)
+                            # FIX: seen-listing entries must ALSO carry
+                            # dedup_id + maps_url — the auto-fill path below
+                            # (map exhausted -> top up from seen_places) reuses
+                            # them in `places`, and the enrich loop later does
+                            # pl["dedup_id"] / pl["maps_url"]. Without this the
+                            # backfilled record raised KeyError: 'dedup_id' and
+                            # the WHOLE /find job crashed with zero results.
+                            info["maps_url"] = href
+                            info["dedup_id"] = key
                             if not include_seen and redis("HGET", "seen", key):
                                 skipped_seen += 1
                                 seen_places.append(info)   # kept for auto-fill
                                 continue
-                            info["maps_url"] = href
-                            info["dedup_id"] = key
                             places.append(info)
                             print(f"    🗺️ {info['name']}")
                         # 3) still short? loop again -> more scrolling + visits
@@ -944,6 +951,8 @@ def find_job(data):
     # ── enrich: website email + score ──
     results = []
     for pl in kept:
+        if not pl.get("dedup_id"):
+            continue   # belt-and-braces: never let a malformed record kill the job
         if time.time() - started > _job_budget(started) - 60:
             break
         email = _website_email(pl.get("website")) if pl.get("website") else ""
