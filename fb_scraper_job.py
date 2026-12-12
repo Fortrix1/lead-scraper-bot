@@ -34,7 +34,23 @@ def _app_link(url):
     return u
 
 
+def post_card(r, n):
+    lines = [f"{n}. 📝 post by {r.get('author') or '(unknown author)'}",
+             f"   🔗 {_app_link(r.get('url', ''))}"]
+    if r.get("author_url"):
+        lines.append(f"   👤 {_app_link(r['author_url'])}")
+    if r.get("date"):
+        lines.append(f"   🕒 posted: {r['date']}")
+    if r.get("text"):
+        lines.append("   💬 " + str(r["text"])[:220])
+    if r.get("error"):
+        lines.append(f"   ⚠️ {r['error']}")
+    return "\n".join(lines)
+
+
 def card(r, n):
+    if r.get("post"):
+        return post_card(r, n)
     lines = [f"{n}. {r.get('name') or '(no name)'}", f"   🔗 {_app_link(r.get('url', ''))}"]
     if r.get("location"):
         lines.append(f"   📍 {r['location']}")
@@ -80,6 +96,18 @@ def write_fb_reports(kept, out_dir, query_label, filters_txt):
     bar = "─" * 46
     for n, r in enumerate(kept, 1):
         lines.append(bar)
+        if r.get("post"):
+            lines.append(f"{n}. 📝 post by {r.get('author') or '(unknown author)'}")
+            lines.append(f"   🔗 {_app_link(r.get('url', ''))}")
+            if r.get("author_url"):
+                lines.append(f"   👤 {_app_link(r['author_url'])}")
+            if r.get("date"):
+                lines.append(f"   🕒 posted: {r['date']}")
+            if r.get("text"):
+                lines.append("   💬 " + str(r["text"])[:220])
+            if r.get("error"):
+                lines.append(f"   ⚠️ {r['error']}")
+            continue
         lines.append(f"{n}. {r.get('name') or '(no name)'}")
         lines.append(f"   🔗 {_app_link(r.get('url', ''))}")
         if r.get("location"):
@@ -106,6 +134,29 @@ def write_fb_reports(kept, out_dir, query_label, filters_txt):
     # ── browser HTML ──
     cards = []
     for n, r in enumerate(kept, 1):
+        if r.get("post"):
+            _pname = _esc(r.get("author") or "(post)")
+            _purl = str(r.get("url") or "")
+            _prows = []
+            if _purl:
+                _prows.append('<a class="row" href="' + _esc(_app_link(_purl)) + '" target="_blank" rel="noopener">'
+                              '<span class="ico">📝</span><span>Open post</span>'
+                              '<span class="go">open ↗</span></a>')
+            if r.get("author_url"):
+                _prows.append('<a class="row" href="' + _esc(_app_link(r["author_url"])) + '" target="_blank" rel="noopener">'
+                              '<span class="ico">👤</span><span>' + _pname + '</span>'
+                              '<span class="go">profile ↗</span></a>')
+            if r.get("date"):
+                _prows.append('<div class="row"><span class="ico">🕒</span><span>posted: '
+                              + _esc(str(r["date"])) + '</span></div>')
+            if r.get("text"):
+                _prows.append('<div class="row"><span class="ico">💬</span><span>'
+                              + _esc(str(r["text"])[:220]) + '</span></div>')
+            _phead = ('<a href="' + _esc(_app_link(_purl)) + '" target="_blank" rel="noopener">' + _pname + '</a>') if _purl else _pname
+            cards.append('<article class="card"><div class="top"><span class="num">#'
+                         + str(n) + '</span><h2>📝 ' + _phead + '</h2></div>'
+                         '<div class="rows">' + "".join(_prows) + '</div></article>')
+            continue
         name = _esc(r.get("name") or "(no name)")
         url = str(r.get("url") or "")
         rows = []
@@ -273,7 +324,8 @@ def process_job(data):
                     print(f"  [fb] debug send failed ({name}): {e}")
         return
 
-    ftype = "people" if data.get("ftype") == "people" else "pages"
+    _ft = str(data.get("ftype") or "pages")
+    ftype = _ft if _ft in ("people", "pages", "posts") else "pages"
     cmd = [sys.executable, str(BASE_DIR / "fb_scraper.py"), "scrape",
            "--query", str(data.get("query", "")),
            "--type", ftype,

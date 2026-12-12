@@ -45,6 +45,7 @@ FIXES vs the old version:
     was itself killing the session faster.
 """
 import argparse, asyncio, csv, json, random, re, sys, time
+from urllib.parse import quote_plus
 from datetime import datetime, timedelta
 from pathlib import Path
 from playwright.async_api import async_playwright
@@ -566,7 +567,195 @@ def extract_result_links(hrefs):
         links.add(base)
     return links
 
+# ── NEW (v12): keyword POST search --------------------------------------------
+# Facebook only shows post-search results to a LOGGED-IN account, so this runs
+# through the saved session like the people/pages searches. It opens
+# facebook.com/search/posts/?q=<keyword>, scrolls hard (defeating the lazy
+# loading that hides older results — the same reason FB Lite shows you more),
+# collects every post permalink, then visits each one and reads the exact
+# Unix timestamp Facebook embeds in the page (data-utime) — so a "today"
+# filter is exact to the second, better than FB Lite's day-granular filter.
+# Honest limitation: Facebook decides how many results a search returns
+# (sometimes 5, sometimes 50) — we collect everything visible and report
+# exactly what was found.
+POST_LINK_RES = [
+    r"^https://(?:www\.)?facebook\.com/permalink\.php\?story_fbid=\d+",
+    r"^https://(?:www\.)?facebook\.com/[A-Za-z0-9.]+/posts/(?:pfbid[A-Za-z0-9_-]+|\d+)",
+    r"^https://(?:www\.)?facebook\.com/[A-Za-z0-9.]+/videos/(?:pfbid[A-Za-z0-9_-]+|\d+)",
+    r"^https://(?:www\.)?facebook\.com/photo(?:\.php)?\?fbid=\d+",
+    r"^https://(?:www\.)?facebook\.com/pfbid[A-Za-z0-9_-]+",
+]
+POST_LINK_SKIP = {"permalink.php", "photo.php", "watch", "login.php", "home.php"}
+
+
+def is_post_link(h):
+    h = (h or "").split("#")[0]
+    return any(re.match(p, h) for p in POST_LINK_RES)
+
+
+async def extract_post(page, url):
+    """Visit one post permalink -> author, exact timestamp, text snippet."""
+    rec = {"url": url, "type": "post", "post": True, "name": None,
+           "author": None, "author_url": None, "text": None,
+           "timestamp": None, "date": None}
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=45000)
+        await dismiss_overlays(page)
+        await human_pause(1.8, 3.2)
+        m = re.match(r"^https://(?:www\.)?facebook\.com/([A-Za-z0-9.]+)/", url)
+        if m and m.group(1).lower() not in POST_LINK_SKIP:
+            rec["author"] = m.group(1)
+            rec["author_url"] = f"https://www.facebook.com/{m.group(1)}"
+            rec["name"] = m.group(1)
+        ts = None
+        try:
+            times = await page.eval_on_selector_all(
+                "[data-utime]",
+                "els => els.map(e => e.getAttribute('data-utime'))")
+            for t in times or []:
+                try:
+                    v = int(t)
+                    if v > 1_000_000_000:
+                        ts = v
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if ts is None:
+            try:
+                html = await page.content()
+                m2 = re.search(r'data-utime="(\d{9,12})"', html)
+                if m2:
+                    ts = int(m2.group(1))
+            except Exception:
+                pass
+        if ts:
+            rec["timestamp"] = ts
+            rec["date"] = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+        try:
+            body = await page.inner_text("body")
+            snippet = re.sub(r"\s+", " ", body or "").strip()
+            rec["text"] = snippet[:350]
+        except Exception:
+            pass
+    except Exception as e:
+        rec["error"] = str(e)[:120]
+    return rec
+
+
+async def scrape_posts(args, out):
+    """Keyword post search: --type posts --query "..." --posted-since/--posted-until
+    (or --active-within N). Needs the saved login session like other searches."""
+    out = Path(args.out)
+    out.mkdir(parents=True, exist_ok=True)
+    if not STATE_FILE.exists() or not state_has_login():
+        console.print("[red]No active login session. Run:[/red]")
+        console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
+        return
+    since = until = None
+    if args.posted_since:
+        try:
+            since = datetime.strptime(args.posted_since, "%Y-%m-%d")
+        except ValueError:
+            console.print(f"[red]Bad --posted-since '{args.posted_since}' — YYYY-MM-DD.[/red]")
+            return
+    if args.posted_until:
+        try:
+            until = datetime.strptime(args.posted_until, "%Y-%m-%d")
+        except ValueError:
+            console.print(f"[red]Bad --posted-until '{args.posted_until}' — YYYY-MM-DD.[/red]")
+            return
+    if args.active_within is not None:
+        since_active = datetime.now() - timedelta(days=args.active_within)
+        if since is None or since_active > since:
+            since = since_active
+    max_posts = min(max(int(args.max), 1), 60)
+
+    async with async_playwright() as p:
+        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
+        page = await ctx.new_page()
+        url = f"https://www.facebook.com/search/posts/?q={quote_plus(args.query)}"
+        console.print(f"[cyan]Searching posts:[/cyan] {url}")
+        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        await dismiss_overlays(page)
+        await human_pause(3, 5)
+        cookie_names = {c["name"] for c in await ctx.cookies()}
+        cur = page.url.lower()
+        if any(bit in cur for bit in CHALLENGE_URL_BITS) or not ({"c_user", "xs"} <= cookie_names):
+            console.print("[red]Session rejected on the posts search page — re-login:[/red]")
+            console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
+            await page.screenshot(path=str(out / "debug_search.png"), full_page=True)
+            await browser.close()
+            return
+        links, seen = [], set()
+        scrolls = 0
+        while len(links) < max_posts * 2 and scrolls < 45:
+            try:
+                hrefs = await page.eval_on_selector_all(
+                    'div[role="main"] a[href]',
+                    "els => els.map(e => e.href)")
+                for h in hrefs or []:
+                    if is_post_link(h) and h not in seen:
+                        seen.add(h)
+                        links.append(h)
+            except Exception:
+                pass
+            console.print(f"  found {len(links)} post links (scroll {scrolls + 1})")
+            await page.mouse.wheel(0, 3200)
+            await human_pause(2, 3.5)
+            scrolls += 1
+        await browser.close()
+
+    if not links:
+        console.print(f"[yellow]0 post links found. Facebook decides how many results a search returns — try a broader keyword.[/yellow]")
+        return
+
+    console.print(f"[green]Visiting up to {max_posts} posts for exact dates...[/green]")
+    results = []
+    async with async_playwright() as p:
+        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
+        page = await ctx.new_page()
+        for i, link in enumerate(links[:max_posts], 1):
+            console.print(f"  [{i}/{min(len(links), max_posts)}] {link[:80]}")
+            results.append(await extract_post(page, link))
+            await human_pause(1.5, 3.0)
+        await browser.close()
+
+    kept = []
+    for r in results:
+        if since is None and until is None:
+            kept.append(r)
+            continue
+        if not r.get("timestamp"):
+            kept.append(r)          # undated posts kept, like undated profiles
+            continue
+        d = datetime.fromtimestamp(r["timestamp"])
+        if since is not None and d < since:
+            continue
+        if until is not None and d > until + timedelta(days=1):
+            continue
+        kept.append(r)
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    json_path = out / f"results_{stamp}.json"
+    csv_path = out / f"results_{stamp}.csv"
+    json_path.write_text(json.dumps(kept, indent=2, ensure_ascii=False), encoding="utf-8")
+    fields = ["name", "url", "type", "author", "author_url", "text", "date",
+              "timestamp", "location", "about_location", "website", "email",
+              "phone", "last_post_date", "last_post_days_ago", "earliest_year",
+              "inferred_age_years", "created", "error"]
+    with csv_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        for r in kept:
+            w.writerow({k: r.get(k, "") for k in fields})
+    console.print(f"\n[green]Kept {len(kept)} / {len(results)} posts after the date filter.[/green]")
+    console.print(f"Saved:\n  {json_path}\n  {csv_path}")
+
 async def scrape(args):
+    if args.type == "posts":
+        return await scrape_posts(args, Path(args.out))
     if not STATE_FILE.exists():
         console.print("[red]No session. Run: python fb_scraper.py login[/red]")
         console.print("[red]or import browser cookies:[/red]")
@@ -729,7 +918,7 @@ def main():
 
     s = sub.add_parser("scrape", help="run a search")
     s.add_argument("--query", required=True)
-    s.add_argument("--type", choices=["people", "pages"], default="pages")
+    s.add_argument("--type", choices=["people", "pages", "posts"], default="pages")
     s.add_argument("--country", help="ISO code e.g. GB, US, DE (filters by location text)")
     s.add_argument("--min-age-years", type=int, help="min inferred account age in years")
     s.add_argument("--active-within", type=int,

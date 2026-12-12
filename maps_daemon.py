@@ -527,6 +527,74 @@ def _website_email(url):
     return ""
 
 
+# ── NEW (v12): public socials + WhatsApp links on the business's own site ──
+# Plain HTTP only (home + contact/about pages) — no Google budget used.
+SOCIAL_LINK_RES = {
+    "facebook": r'(?:https?:)?//(?:www\.|m\.|web\.)?facebook\.com/[A-Za-z0-9_.\-]{2,}|(?:https?:)?//(?:www\.)?(?:fb\.com|fb\.me)/[A-Za-z0-9_.\-]{2,}',
+    "instagram": r'(?:https?:)?//(?:www\.)?instagram\.com/[A-Za-z0-9_.\-]{2,}',
+    "x": r'(?:https?:)?//(?:www\.|mobile\.)?(?:twitter|x)\.com/[A-Za-z0-9_]{2,}',
+    "linkedin": r'(?:https?:)?//(?:www\.)?linkedin\.com/(?:company|in)/[A-Za-z0-9_\-%.]{2,}',
+    "tiktok": r'(?:https?:)?//(?:www\.)?tiktok\.com/@[A-Za-z0-9_.\-]{2,}',
+    "youtube": r'(?:https?:)?//(?:www\.)?youtube\.com/(?:@[A-Za-z0-9_.\-]{2,}|channel/[A-Za-z0-9_\-]{2,}|c/[A-Za-z0-9_.\-]{2,})|(?:https?:)?//youtu\.be/[A-Za-z0-9_\-]{6,}',
+    "pinterest": r'(?:https?:)?//(?:www\.)?pinterest\.[a-z.]{2,6}/[A-Za-z0-9_.\-]{2,}',
+    "whatsapp": r'(?:https?:)?//(?:wa\.me/\d{6,15}|api\.whatsapp\.com/send\?[^"\'<>\s]{4,}|chat\.whatsapp\.com/[A-Za-z0-9]{6,})',
+}
+_SOCIAL_PATH_SKIP = {"sharer", "share", "share.php", "sharer.php", "intent", "login",
+                     "dialog", "plugins", "plugin", "hashtag", "explore", "watch",
+                     "home", "pages", "events", "policies", "privacy", "help",
+                     "about", "signup", "settings", "bookmarks", "saved", "login.php"}
+
+
+def _website_socials(url):
+    """First public social-profile / WhatsApp link per platform found on the
+    business's own site (home + contact-ish pages). Returns {net: url}."""
+    out = {}
+    if not url:
+        return out
+    try:
+        base = f"{urlparse(url).scheme}://{urlparse(url).netloc}"
+    except Exception:
+        return out
+    pages = [url] + [base + p for p in ("/contact", "/contact-us", "/about", "/about-us")]
+    seen = set()
+    for u in pages:
+        if u in seen or len(out) >= 8:
+            continue
+        seen.add(u)
+        try:
+            r = requests.get(u, headers={"User-Agent": UA}, timeout=8,
+                             allow_redirects=True)
+        except Exception:
+            continue
+        if r.status_code != 200:
+            continue
+        html = r.text[:300000]
+        for net, pat in SOCIAL_LINK_RES.items():
+            if net in out:
+                continue
+            m = re.search(pat, html, re.I)
+            if not m:
+                continue
+            link = m.group(0)
+            if link.startswith("//"):
+                link = "https:" + link
+            elif not link.startswith("http"):
+                link = "https://" + link.lstrip("/")
+            if net == "whatsapp":
+                if "wa.me" in link or "send?" in link:
+                    link = link.split("?")[0]
+                out[net] = link
+                continue
+            seg = urlparse(link).path.strip("/").split("/")
+            first = seg[0].lower() if seg and seg[0] else ""
+            if not first or first in _SOCIAL_PATH_SKIP:
+                continue
+            if net == "tiktok" and not first.startswith("@"):
+                continue
+            out[net] = link
+    return out
+
+
 def _squash(s):
     return re.sub(r"[^a-z0-9]", "", (s or "").lower())
 
@@ -570,6 +638,7 @@ def write_find_html_report(results, campaign, txt_path, sample_mode=False):
     n_email = sum(1 for r in results if r.get("email"))
     n_phone = sum(1 for r in results if r.get("phone"))
     n_web = sum(1 for r in results if r.get("website"))
+    n_soc = sum(1 for r in results if r.get("socials"))
 
     cards = []
     for i, r in enumerate(results, 1):
@@ -604,6 +673,26 @@ def write_find_html_report(results, campaign, txt_path, sample_mode=False):
             rows.append('<a class="row" href="tel:' + _esc(tel) + '">'
                         '<span class="ico">📞</span><span>' + _esc(str(phone_disp)) + '</span>'
                         '<span class="go">tap to call ↗</span></a>')
+        if not sample_mode:
+            _soc = r.get("socials") or {}
+            _wa = _soc.get("whatsapp")
+            if not _wa and r.get("phone"):
+                _d = re.sub(r"\D", "", str(r["phone"]))
+                if len(_d) >= 10:
+                    _wa = f"https://wa.me/{_d}"
+            if _wa:
+                rows.append('<a class="row wa" href="' + _esc(_wa) + '" target="_blank" rel="noopener">'
+                            '<span class="ico">🟢</span><span>WhatsApp</span>'
+                            '<span class="go">chat ↗</span></a>')
+            for _net in ("facebook", "instagram", "tiktok", "youtube", "pinterest", "x", "linkedin"):
+                _link = _soc.get(_net)
+                if _link:
+                    _ico = {"facebook": "📘", "instagram": "📸", "tiktok": "🎵",
+                            "youtube": "▶️", "pinterest": "📌", "x": "𝕏",
+                            "linkedin": "💼"}.get(_net, "🔗")
+                    rows.append('<a class="row" href="' + _esc(_link) + '" target="_blank" rel="noopener">'
+                                '<span class="ico">' + _ico + '</span><span>' + _net + '</span>'
+                                '<span class="go">open ↗</span></a>')
         if r.get("website"):
             w = str(r["website"])
             host = w.split("//")[-1].split("/")[0]
@@ -655,7 +744,7 @@ def write_find_html_report(results, campaign, txt_path, sample_mode=False):
         '.rows{margin-top:8px;display:grid;gap:6px}'
         '.row{display:flex;align-items:center;gap:10px;background:#0b1428;border:1px solid var(--line);'
         'border-radius:10px;padding:10px 12px;color:var(--txt)}'
-        'a.row:hover{border-color:var(--acc)}'
+        'a.row:hover{border-color:var(--acc)}.row.wa{background:#0b3d2e;border-color:#1f5c45}.row.wa .go{color:#4ade80}.row.wa:hover{border-color:#25d366}'
         '.ico{width:22px;text-align:center}'
         '.go{margin-left:auto;color:var(--mut);font-size:12px;white-space:nowrap}'
         '.btn{display:inline-block;margin-top:12px;background:#1d4ed8;color:#fff;'
@@ -671,6 +760,7 @@ def write_find_html_report(results, campaign, txt_path, sample_mode=False):
         '<span class="chip">📞 <b>' + str(n_phone) + '</b> with phone</span>'
         '<span class="chip">📧 <b>' + str(n_email) + '</b> with email</span>'
         '<span class="chip">🌐 <b>' + str(n_web) + '</b> with website</span>'
+        '<span class="chip">🔗 <b>' + str(n_soc) + '</b> with socials</span>'
         '</div></header><main>' + "".join(cards) + '</main>'
         '<footer>Tap 📞 to call · 📧 to write · 📍 for directions · 🌐 to open their site.</footer>'
         '</body></html>'
@@ -857,9 +947,12 @@ def find_job(data):
         if time.time() - started > _job_budget(started) - 60:
             break
         email = _website_email(pl.get("website")) if pl.get("website") else ""
+        socials = _website_socials(pl.get("website")) if pl.get("website") else {}
         score = 0
         if email:
             score += 25
+        if socials:
+            score += 5
         if pl.get("phone"):
             score += 15
         if pl.get("website"):
@@ -879,6 +972,7 @@ def find_job(data):
             "rating": pl.get("rating", ""),
             "reviews": pl.get("reviews", 0),
             "email": email,
+            "socials": socials,
             "maps_url": pl.get("maps_url", ""),
             "score": score,
             "dedup_id": pl["dedup_id"],
@@ -892,6 +986,7 @@ def find_job(data):
     for rec in results:
         redis("HSET", "leads:status", rec["dedup_id"], json.dumps({
             "name": rec["name"], "phone": rec["phone"], "email": rec["email"],
+            "socials": rec.get("socials"),
             "score": rec["score"], "campaign": campaign, "status": "new",
             "updated": datetime.now(timezone.utc).isoformat()[:16],
         }))
@@ -938,6 +1033,16 @@ def find_job(data):
                 (f" ({r['reviews']} reviews)" if r["reviews"] else "") + "\n"
         if phone:
             line += f"    📞 {phone}\n"
+            if not sample_mode:
+                _wa_digits = re.sub(r"\D", "", str(r["phone"]))
+                _wa_link = (r.get("socials") or {}).get("whatsapp") or \
+                    (f"https://wa.me/{_wa_digits}" if len(_wa_digits) >= 10 else "")
+                if _wa_link:
+                    line += f"    🟢 WhatsApp: {_wa_link}\n"
+        for _net, _link in (r.get("socials") or {}).items():
+            if _net == "whatsapp":
+                continue
+            line += f"    🔗 {_net}: {_link}\n"
         if r["website"]:
             line += f"    🌐 {r['website']}\n"
         if email:

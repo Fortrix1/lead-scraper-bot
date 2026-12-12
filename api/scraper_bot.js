@@ -1428,7 +1428,9 @@ function scoutSearchLabel(savedSearch, platform) {
 
   const SOCIAL_HOSTS = {
     facebook: ['facebook.com'], instagram: ['instagram.com'],
-    x: ['x.com', 'twitter.com'], linkedin: ['linkedin.com']
+    x: ['x.com', 'twitter.com'], linkedin: ['linkedin.com'],
+    tiktok: ['tiktok.com'], youtube: ['youtube.com', 'youtu.be'],
+    pinterest: ['pinterest.com'], whatsapp: ['wa.me', 'api.whatsapp.com', 'chat.whatsapp.com']
   }
   const SOCIAL_PLACEHOLDERS = new Set([
     'shopify', 'shopifyplus', 'shopifydevelopers', 'yourstore', 'yourbrand',
@@ -1453,6 +1455,22 @@ function scoutSearchLabel(savedSearch, platform) {
       if (platform === 'linkedin') {
         if (!['company', 'in'].includes((parts[0] || '').toLowerCase()) || !parts[1]) return null
         if (SOCIAL_PLACEHOLDERS.has(parts[1].toLowerCase())) return null
+      } else if (platform === 'whatsapp') {
+        // wa.me answers 200 even for unused numbers — keep the link; the
+        // WhatsApp app itself confirms whether the chat opens.
+        if (host === 'chat.whatsapp.com') return 'https://chat.whatsapp.com' + u.pathname
+        const digits = (u.pathname.replace(/\D/g, '') || (u.searchParams.get('phone') || '').replace(/\D/g, ''))
+        return digits.length >= 6 ? `https://wa.me/${digits}` : null
+      } else if (platform === 'tiktok') {
+        if (parts.length === 1 && /^@[a-zA-Z0-9_.-]{2,}$/.test(parts[0])) return `https://www.tiktok.com/${parts[0]}`
+        return null
+      } else if (platform === 'youtube') {
+        if (host === 'youtu.be') return `https://youtu.be${u.pathname}`
+        if (parts.length >= 2 && (parts[0].startsWith('@') || ['channel', 'c', 'user'].includes(parts[0]))) return `https://www.youtube.com${u.pathname}`
+        return null
+      } else if (platform === 'pinterest') {
+        if (parts.length >= 1 && /^[a-zA-Z0-9_.-]{2,}$/.test(parts[0]) && !['pin', 'search', 'ideas', 'topics'].includes(parts[0].toLowerCase())) return `https://www.pinterest.com/${parts.join('/')}`
+        return null
       } else {
         if (parts.length !== 1 || !/^[a-zA-Z0-9_.-]+$/.test(parts[0])) return null
         if (SOCIAL_PLACEHOLDERS.has(parts[0].toLowerCase())) return null
@@ -1468,6 +1486,10 @@ function scoutSearchLabel(savedSearch, platform) {
       instagram: /(?:https?:)?\/\/(?:www\.)?instagram\.com\/[a-zA-Z0-9_.\-]+|(?<![\w\/@.])instagram\.com\/[a-zA-Z0-9_.\-]+/gi,
       x:         /(?:https?:)?\/\/(?:www\.|mobile\.)?(?:twitter|x)\.com\/[a-zA-Z0-9_.\-]+/gi,
       linkedin:  /(?:https?:)?\/\/(?:www\.)?linkedin\.com\/(?:company|in)\/[a-zA-Z0-9_.\-]+/gi,
+      tiktok:    /(?:https?:)?\/\/(?:www\.)?tiktok\.com\/@[a-zA-Z0-9_.\-]+/gi,
+      youtube:   /(?:https?:)?\/\/(?:www\.)?(?:youtube\.com\/(?:@[a-zA-Z0-9_.\-]+|channel\/[a-zA-Z0-9_\-]+|c\/[a-zA-Z0-9_.\-]+)|youtu\.be\/[a-zA-Z0-9_\-]{6,})/gi,
+      pinterest: /(?:https?:)?\/\/(?:www\.)?pinterest\.[a-z.]+\/[a-zA-Z0-9_.\-/]+/gi,
+      whatsapp:  /(?:https?:)?\/\/(?:wa\.me\/\d+|api\.whatsapp\.com\/send\?[^"'<>\s]+|chat\.whatsapp\.com\/[a-zA-Z0-9]+)/gi,
     }
     for (const [key, pat] of Object.entries(patterns)) {
       for (const m of text.match(pat) || []) {
@@ -1511,6 +1533,7 @@ function scoutSearchLabel(savedSearch, platform) {
     } catch { return true }
   }
   async function validateSocialUrl(platform, url) {
+    if (platform === 'whatsapp') return true   // wa.me answers 200 for every number; the app confirms on open
     if (platform === 'facebook') return validateFacebookUrl(url)
     try {
       const r = await fetch(url, {
@@ -1518,7 +1541,7 @@ function scoutSearchLabel(savedSearch, platform) {
         headers: { 'User-Agent': ROTATING_UAS[Math.floor(Math.random() * ROTATING_UAS.length)] }
       })
       const finalHost = new URL(r.url || url).hostname.toLowerCase().replace(/^(www|m|mobile)\./, '')
-      if (!SOCIAL_HOSTS[platform].includes(finalHost)) return false
+      if (!SOCIAL_HOSTS[platform].some(h => finalHost === h || finalHost.endsWith('.' + h))) return false
       if ([404, 410].includes(r.status)) return false
       if ([401, 403, 429, 999].includes(r.status)) return true
       if (!r.ok) return false
@@ -4161,10 +4184,11 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         return {
           text:
             `<b>📘 Facebook Search</b>\n\n` +
-            `Find people or pages on Facebook, filtered by country, account age and <b>recent activity</b>: only profiles that posted within the last N days — or between two dates you pick — so you know they're alive. Profiles whose posts can't be dated are kept, tagged "activity unknown".\n\n` +
+            `Find people, pages, or keyword posts on Facebook, filtered by country, account age and <b>recent activity</b>: only profiles that posted within the last N days — or between two dates you pick — so you know they're alive. Profiles whose posts can't be dated are kept, tagged "activity unknown".\n\n` +
             `Runs on the PC running the daemon — it drives a real browser with your logged-in Facebook session (one-time <code>python fb_scraper.py login</code> there).`,
           kb: [
             [go('👤 Find people', 'fb:start:people'), go('📄 Find pages', 'fb:start:pages')],
+            [go('📝 Posts by keyword', 'fb:start:posts')],
             nav()
           ]
         }
@@ -4410,10 +4434,11 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     return {
       text:
         `<b>📘 Facebook Search</b>\n\n` +
-        `Find people or pages on Facebook, filtered by country, account age and <b>recent activity</b> — only profiles that posted within the window you pick (undated profiles are kept, tagged).\n\n` +
+        `Find people, pages, or keyword posts on Facebook, filtered by country, account age and <b>recent activity</b> — only profiles that posted within the window you pick (undated profiles are kept, tagged).\n\n` +
         `<b>Where should it run?</b>\n\n` + modeBlock,
       kb: [
         [B('👤 Find people', 'fb:start:people'), B('📄 Find pages', 'fb:start:pages')],
+        [B('📝 Posts by keyword', 'fb:start:posts')],
         [B(runon === 'cloud' ? '☁️ Cloud ✅' : '☁️ Run in cloud (PC can be off)', 'fbmode:cloud'),
          B(runon === 'pc' ? '🖥 My PC ✅' : '🖥 Run on my PC', 'fbmode:pc')],
         [B('⬅️ Back', 'menu:main'), B('🏠 Main menu', 'menu:main')]
@@ -5064,9 +5089,12 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
       if (data.startsWith('fb:start:')) {
         if (!(await gateOwnerSession(cbChatId, cbUserId, '/fb', ''))) return res.status(200).send('OK')
         const wq = await getUserQueue(cbUserId)
-        wq.wizard = { cmd: 'fb', ftype: data.endsWith(':people') ? 'people' : 'pages', step: 'query' }
+        const _ft = data.endsWith(':people') ? 'people' : data.endsWith(':posts') ? 'posts' : 'pages'
+        wq.wizard = { cmd: 'fb', ftype: _ft, step: 'query' }
         await saveUserQueue(cbUserId, wq)
-        await send(cbChatId, `📘 What should I search for on Facebook? Type a phrase, e.g. "coffee shop owners".`)
+        await send(cbChatId, _ft === 'posts'
+          ? `📝 What keyword should I search POSTS for? Type a phrase, e.g. "myshopify.com" or "new cafe opening".`
+          : `📘 What should I search for on Facebook? Type a phrase, e.g. "coffee shop owners".`)
         return res.status(200).send('OK')
       }
       if (data.startsWith('fbact:') || data.startsWith('fbcount:')) {
@@ -5092,7 +5120,9 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
           wq.wizard.active_until = ''
           wq.wizard.step = 'count'
           await saveUserQueue(cbUserId, wq)
-          await sendKeyboard(cbChatId, `✅ Activity filter set. How many profiles should I visit (max 40)?`, [
+          await sendKeyboard(cbChatId, wq.wizard.ftype === 'posts'
+            ? `✅ Posted-when filter set. How many posts should I collect (max 40)?`
+            : `✅ Activity filter set. How many profiles should I visit (max 40)?`, [
             [{ text: '10', callback_data: 'fbcount:10' }, { text: '20', callback_data: 'fbcount:20' }, { text: '40', callback_data: 'fbcount:40' }]
           ])
           return res.status(200).send('OK')
@@ -5615,6 +5645,18 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         } else
         if (wq.wizard.step === 'query') {
           wq.wizard.query = text.slice(0, 80)
+          if (wq.wizard.ftype === 'posts') {
+            // Posts search: no country/age steps — jump to the posted-when picker.
+            await saveUserQueue(userId, wq)
+            await sendKeyboard(chatId, `🕒 "posted when?" — keep only posts published in:`, [
+              [{ text: '🕐 Today', callback_data: 'fbact:1' }],
+              [{ text: '🕐 Last 3 days', callback_data: 'fbact:3' }],
+              [{ text: '🕐 Last 7 days', callback_data: 'fbact:7' }],
+              [{ text: '📅 Custom date range', callback_data: 'fbact:custom' }],
+              [{ text: '♾ Any time', callback_data: 'fbact:0' }]
+            ])
+            return res.status(200).send('OK')
+          }
           wq.wizard.step = 'country'
           await saveUserQueue(userId, wq)
           await send(chatId, `🌍 Country filter? Reply with a code like GB, US, NG — or "skip" for any country.`)
