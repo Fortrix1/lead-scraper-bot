@@ -1297,17 +1297,22 @@ def handle_job(data):
         if _chat and jtype:
             send_telegram(_chat,
                           f"▶️ Starting your {jtype} job ({data.get('job_id')}) now…")
+        job_status = {"status": "completed"}
         if jtype == "discovery":
             import web_discovery
             web_discovery.process_job(data)
         elif jtype == "fbscrape":
             import fb_scraper_job
-            fb_scraper_job.process_job(data)
+            res = fb_scraper_job.process_job(data)
+            if isinstance(res, dict) and res.get("status"):
+                job_status = res
         elif jtype == "find":
             find_job(data)
         else:
             send_telegram(str(data.get("chat_id", "")),
                           f"⚠️ Unknown job type '{jtype}' — job skipped.")
+            job_status = {"status": "failed"}
+        return job_status
     finally:
         # The bot sets inflight:{uid} the moment a job is queued; clear it the
         # moment the job ends so the user is never permanently locked out.
@@ -1444,8 +1449,13 @@ def main():
             did_any_job = True
             print(f"job {data.get('job_id')} ({data.get('type')}) starting")
             try:
-                handle_job(data)
-                print(f"job {data.get('job_id')} finished")
+                st = handle_job(data)
+                st = (st or {}).get("status", "completed") if isinstance(st, dict) else "completed"
+                print(f"job {data.get('job_id')} finished — status: {st}")
+                if st not in ("completed",):
+                    send_telegram(str(data.get("chat_id", "")),
+                        f"🏁 Job {data.get('job_id')} ended with status: {st} — "
+                        f"{'results above are partial/empty, not a full success.' if st != 'failed' else 'the job FAILED.'}")
             except Exception as e:
                 print(f"job crashed: {e}")
                 send_telegram(str(data.get("chat_id", "")),

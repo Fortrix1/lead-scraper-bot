@@ -98,10 +98,12 @@ def card(r, n):
 
 
 def _diag_summary(diag, kept_count):
-    """One honest Telegram line about WHY a search ended the way it did."""
+    """One honest Telegram block about WHY a search ended the way it did -
+    distinguishing completed / complete-but-partial / incomplete / failed."""
     if not diag:
         return ""
     incomplete = diag.get("search_incomplete")
+    partial = diag.get("search_complete_partial")
     reason = diag.get("incomplete_reason", "")
     inspected = diag.get("candidates_inspected", 0)
     cards = diag.get("result_cards_detected", 0)
@@ -113,16 +115,43 @@ def _diag_summary(diag, kept_count):
         why = {"inspection_limit_reached":
                    f"inspected the full candidate limit ({limit}) - only {kept_count} qualified",
                "facebook_exposed_limited_candidates":
-                   "Facebook stopped exposing more results",
-               "facebook_exposed_no_results":
-                   "Facebook exposed no result cards for this keyword",
+                   "Facebook stopped exposing more results before your count was reached",
+               "results_not_loaded":
+                   "Facebook never loaded result containers (empty main region)",
+               "extraction_no_containers":
+                   "anchors existed but no result containers were found",
+               "session_rejected":
+                   "the saved session was rejected on the search page",
                "no_keyword_match_on_any_card":
-                   "the keyword was not found in any result card's text or links"}.get(reason, reason)
+                   "the keyword was not found in any result card's text or links",
+               "internal_exception":
+                   "the scraper hit an internal error mid-run"}.get(reason, reason)
         parts.append(f"⚠️ search INCOMPLETE: {why}. Returning the {kept_count} that qualified"
                      + (" - raise the candidate limit to dig deeper." if reason == "inspection_limit_reached" else "."))
+    elif partial:
+        parts.append(f"✅ search COMPLETE (feed exhausted) - Facebook had no more results; "
+                     f"{kept_count} delivered against your requested count.")
     else:
         parts.append(f"✅ search complete - {kept_count} qualifying results.")
     return "\n".join(parts)
+
+
+def _status_from(diag, kept_count, timed_out=False, crashed_rc=None, no_results_file=False):
+    """Single source of truth for job status, shared by the Telegram message
+    AND the daemon log line - a failed run can never print 'finished'."""
+    if crashed_rc is not None:
+        return "failed"
+    if timed_out:
+        return "timeout_partial" if kept_count else "timeout"
+    if no_results_file:
+        return "failed"
+    if not diag:
+        return "completed" if kept_count else "no_results"
+    if diag.get("search_incomplete"):
+        return "incomplete"
+    if diag.get("search_complete_partial"):
+        return "complete_partial"
+    return "completed" if kept_count else "no_results"
 
 
 def _session_help() -> str:
@@ -137,17 +166,24 @@ def _session_help() -> str:
 
 
 def process_job(data):
+    """Returns a status dict: {status, kept, results_file} where status is one of
+    completed | complete_partial | incomplete | no_results | timeout_partial |
+    timeout | failed. maps_daemon.py prints THIS status next to the job line, so
+    rc=2 / crashed jobs are never reported as plain 'finished'."""
     chat_id = str(data.get("chat_id", ""))
     print(f"  [fb] job received, chat_id={chat_id!r}, query={data.get('query')!r}")
     out = BASE_DIR / "fb_results"
     out.mkdir(parents=True, exist_ok=True)
+
+    def _finish(status, kept=0, results_file=None):
+        return {"status": status, "kept": kept, "results_file": results_file}
 
     state_file = BASE_DIR / "fb_state.json"
     if not state_file.exists():
         print("  [fb] no fb_state.json on this machine - cannot run here")
         md.send_telegram(chat_id,
             "⚠️ No Facebook login session on this machine yet.\n\n" + _session_help())
-        return
+        return _finish("failed")
 
     # ── Validate the session BEFORE driving a real search ──
     try:
@@ -203,7 +239,7 @@ def process_job(data):
                     md.send_telegram_document(chat_id, str(p), caption=cap)
                 except Exception as e:
                     print(f"  [fb] debug send failed ({name}): {e}")
-        return
+        return _finish("failed")
 
     _ft = str(data.get("ftype") or "pages")
     ftype = _ft if _ft in ("people", "pages", "posts") else "pages"
@@ -258,26 +294,28 @@ def process_job(data):
     print(f"  [fb] scraper exited, rc={proc.returncode}, timed_out={timed_out}")
     if timed_out:
         md.send_telegram(chat_id, "⏱️ Facebook job hit its time limit - sending whatever finished.")
-    elif proc.returncode not in (0, None, 2):
-        # ── A crash (rc 1) is a FAILED job, never "finished". rc 2 means the
-        # search was INCOMPLETE - partial results below are kept and labeled. ──
+    crashed_rc = None
+    if proc.returncode not in (0, None) and not (proc.returncode == 2 and not timed_out):
+        # rc 1 = crash. rc 2 = INCOMPLETE search (partial results below are
+        # kept and labeled) - only when it wasn't a timeout kill.
+        crashed_rc = proc.returncode
+    if crashed_rc is not None:
         tail = "\n".join((scraper_out or "").splitlines()[-12:])
         md.send_telegram(chat_id,
             f"❌ Facebook search FAILED — the scraper crashed (exit code "
-            f"{proc.returncode}), so the job did NOT complete.\n\n"
+            f"{crashed_rc}), so the job did NOT complete.\n\n"
             f"Last scraper output:\n{tail[-1400:]}\n\n"
             f"Next steps: run `python fb_scraper.py verify` on the daemon PC to "
             f"see exactly what Facebook served (screenshots/HTML land in "
             f"fb_results/ and fb_debug/).")
-        raise RuntimeError(
-            f"fb_scraper exited with rc={proc.returncode} - job failed")
+        return _finish("failed")
 
     new_files = sorted(set(glob.glob(str(out / "results_*.json"))) - before,
                        key=os.path.getmtime)
+    results_file = new_files[-1] if new_files else None
     if not new_files:
         md.send_telegram(chat_id,
-            "No results were produced - the search likely found 0 candidates "
-            "(or the session was rejected mid-run). "
+            "❌ Facebook search produced no results file - the job did NOT complete. "
             "I'm sending you the screenshot the browser saw, plus the raw page, "
             "so you can see exactly what Facebook served. "
             "If it shows a login/verification page, re-run: python fb_scraper.py login")
@@ -289,12 +327,12 @@ def process_job(data):
         if page.exists():
             md.send_telegram_document(chat_id, str(page),
                                       caption="Raw HTML of what Facebook served")
-        return
+        return _finish("failed")
     try:
         payload = json.loads(Path(new_files[-1]).read_text(encoding="utf-8"))
     except Exception as e:
         md.send_telegram(chat_id, f"⚠️ Couldn't read the results file: {e}")
-        return
+        return _finish("failed")
 
     # Accept BOTH shapes: old plain list, new {"results": [...], "_diag": {...}}
     if isinstance(payload, dict):
@@ -304,16 +342,31 @@ def process_job(data):
         kept = payload
         diag = {}
 
+    job_status = _status_from(diag, len(kept), timed_out=timed_out)
+    print(f"  [fb] job status: {job_status} ({len(kept)} kept)")
+
     if not kept:
         md.send_telegram(chat_id,
             "0 leads passed your filters. Loosen the country / age / activity filters and try again."
             + ("\n\n" + _diag_summary(diag, 0) if diag else ""))
-        return
+        return _finish(job_status)
 
     print(f"  [fb] {len(kept)} lead(s) kept - sending to {chat_id}")
     incomplete = bool(diag.get("search_incomplete"))
-    partial_tag = "⚠️ PARTIAL — " if incomplete else ""
+    partial_complete = bool(diag.get("search_complete_partial")) and not incomplete
+    partial_tag = "⚠️ PARTIAL — " if incomplete else \
+        ("ℹ️ complete search, fewer matches than requested — " if partial_complete else "")
     header = f"📘 {partial_tag}Facebook results — {len(kept)} lead(s) ({ftype})"
+
+    # ── CONSOLIDATED OUTPUT: one compact ALL FOUND LINKS index first, then the
+    #    full details list - no scrolling back through batches. ──
+    index_lines = [f"🔗 ALL FOUND LINKS — {len(kept)} post(s), one place, no scrolling back:"]
+    for i, r in enumerate(kept, 1):
+        link = r.get("post_permalink") or r.get("url") or "(no permalink)"
+        author = r.get("author") or ""
+        index_lines.append(f"{i}. {link}   {('— ' + author) if author else ''}".rstrip())
+    md.send_telegram(chat_id, "\n".join(index_lines))
+
     BATCH = 5
     for i in range(0, len(kept), BATCH):
         chunk = kept[i:i + BATCH]
@@ -328,8 +381,16 @@ def process_job(data):
     if summary:
         md.send_telegram(chat_id, summary)
 
-    try:
-        md.send_telegram_document(chat_id, new_files[-1],
-                                  caption=(f"Facebook results — {len(kept)} leads{' (PARTIAL: search incomplete, see diagnostics)' if incomplete else ''} (full JSON incl. diagnostics)"))
-    except Exception as e:
-        print(f"  FB document send failed: {e}")
+    # ── deliver the complete reports: JSON (data) + TXT (readable) + HTML (clickable) ──
+    stem = str(Path(new_files[-1]).with_suffix(""))
+    for path, cap in ((new_files[-1], f"Facebook results — {len(kept)} leads"
+                       + (" (PARTIAL: search incomplete, see diagnostics)" if incomplete else "")
+                       + " — full JSON incl. diagnostics"),
+                      (stem + ".txt", "Full TXT report — complete text of every post"),
+                      (stem + ".html", "Full HTML report — open in a browser, every link clickable")):
+        if os.path.exists(path):
+            try:
+                md.send_telegram_document(chat_id, path, caption=cap)
+            except Exception as e:
+                print(f"  FB document send failed ({os.path.basename(path)}): {e}")
+    return _finish(job_status, kept=len(kept), results_file=new_files[-1])
