@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-fb_scraper.py - Facebook people/pages/posts scraper (v14 - content-inspecting,
+fb_scraper.py - Facebook people/pages/posts scraper (v16 - content-inspecting,
 search-page expansion, verified see-more, honest diagnostics + exit codes).
 
 WHAT CHANGED IN THIS VERSION (read this first):
@@ -55,7 +55,7 @@ WHAT CHANGED IN THIS VERSION (read this first):
   8. All JavaScript embedded in Python strings is raw (r"") so no invalid
      escape-sequence warnings are emitted.
 
-  v15 (this fix):
+  v15:
     * IDENTITY CONTRACT RESTORED - CARD_COLLECT_JS returns a stable
       "identity" for every card (verified permalink when available, else a
       deterministic fingerprint of author + timestamp + normalized text) and
@@ -71,12 +71,58 @@ WHAT CHANGED IN THIS VERSION (read this first):
       search stops the moment the requested qualifying count is reached, and
       only NEW UNIQUE candidates count as feed progress (a See More click
       never resets the stagnation counter).
+
+  v16 (this fix):
+    * CARD-ONLY RECORDS NEVER COUNT AS RESULTS. A search card whose post
+      cannot be opened is saved as an UNVERIFIED PARTIAL (clearly labeled,
+      separate "partials" list in every report) - it can never trigger
+      requested_count_reached. --max N now provably means N fully opened,
+      fully verified posts.
+    * PERMALINK RESOLUTION REWRITTEN around verified post-specific elements:
+      (1) the card's own TIMESTAMP ANCHOR ([data-utime]'s closest link) -
+      Facebook anchors every post's timestamp to the post's own permalink;
+      (2) any post-shaped href in the card, now ALSO including
+      /story.php?story_fbid= (the personal-post permalink the old patterns
+      missed), /reel/, and any URL carrying story_fbid;
+      (3) as a last resort the timestamp control is CLICKED and the landing
+      URL is used only when it verifies as post-shaped. Arbitrary links,
+      author profiles and external URLs are never opened as posts.
+    * DATE FILTERS NOW APPLY TO VERIFICATION: with --posted-since /
+      --posted-until / --active-within, an opened post without a verified
+      [data-utime] timestamp is NOT a verified date match - it is kept as an
+      unverified partial (reason recorded), never in the qualifying count.
+      (With no date filter selected there is nothing to verify against, so
+      nothing changes.)
+    * HONEST COUNTERS, each counted separately and reported in _diag + all
+      reports: candidates discovered vs opened vs fully extracted vs
+      card-only partials vs verified keyword matches vs verified date
+      matches vs fully qualifying results.
+
+Usage:
+  python fb_scraper.py login                     # log in manually (browser window)
+  python fb_scraper.py login --cookies cookies.json
+      # import a Cookie-Editor export from your NORMAL browser instead of
+      # logging in manually. Best fix for the stuck two-step-verification /
+      # CAPTCHA spinner: complete the verification in your real browser, export
+      # the facebook.com cookies, feed them here.
+  python fb_scraper.py verify                    # NEW: detailed session check
+  python fb_scraper.py doctor                    # quick session health check
+  python fb_scraper.py scrape --query "coffee shops" --type pages --country GB \
+      --min-age-years 3 --active-within 30 --max 60 --out ./results
+  python fb_scraper.py scrape --query "boutique owners" --type people \
+      --posted-since 2026-10-01 --posted-until 2026-11-25 --max 40
+
+Activity filters (all keep profiles whose posts can't be dated, tagged):
+  --active-within N        most recent visible post within N days
+  --posted-since DATE      most recent post on/after YYYY-MM-DD (with --active-within,
+                           the stricter of the two wins)
+  --posted-until DATE      most recent post on/before YYYY-MM-DD
 """
 import argparse, asyncio, csv, hashlib, json, random, re, sys, time
 import html as htmlmod
 from difflib import SequenceMatcher
 from urllib.parse import quote_plus, urlparse, parse_qs, unquote
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date as _date
 from zoneinfo import ZoneInfo
 from pathlib import Path
 from playwright.async_api import async_playwright
@@ -189,6 +235,11 @@ DIAG = {
     "keyword_matches_url": 0,
     "redirect_targets_resolved": 0,
     "stop_reason": "",
+    # v16: verified vs unverified accounting (each counter means one thing)
+    "unverified_keyword_matches": 0,   # keyword matched on a card preview ONLY (post never opened)
+    "unverified_date_kept": 0,         # opened post had no verifiable timestamp while a date filter was on
+    "verified_date_matches": 0,        # opened post whose timestamp VERIFIES inside the selected range
+    "partial_results": 0,            # unverified partials saved (never counted toward --max)
 }
 
 
@@ -279,7 +330,7 @@ def classify_link(url):
         return "external", u
     if re.match(r"^/permalink\.php", path) or "/posts/" in path \
             or "/videos/" in path or "/photos/" in path \
-            or re.search(r"/photo(\.php)?|/pfbid", path):
+            or re.search(r"/photo(\.php)?|/pfbid|/story\.php", path):
         return "post", u
     if "/groups/" in path:
         return "group", u
@@ -344,7 +395,6 @@ def with_redirect_targets(hrefs):
 
 def _norm_text(s):
     return re.sub(r"\s+", " ", (s or "").lower()).strip()
-
 
 # ------------------------------------------------------------------
 # Session helpers (unchanged)
@@ -764,19 +814,22 @@ async def extract_profile(page, url, kind):
         rec["error"] = str(e)[:120]
     return rec
 
-
 # ------------------------------------------------------------------
 # POSTS MODE
 # ------------------------------------------------------------------
 # Post-shaped URLs. ANY of these marks a post link; they are used together
 # with the in-page collector so a markup change in one place doesn't kill
-# discovery.
+# discovery. v16: story.php?story_fbid= (the personal-post permalink the old
+# patterns missed), /reel/, and any URL carrying story_fbid are now accepted.
 POST_LINK_RES = [
     r"permalink\.php\?[^#]*story_fbid=\d+",
+    r"/story\.php\?[^#]*story_fbid=\d+",
     r"/posts/(?:pfbid[\w-]+|\d+)(?:[/?#]|$)",
     r"/videos/(?:pfbid[\w-]+|\d+)(?:[/?#]|$)",
+    r"/reel/(?:pfbid[\w-]+|\d+)(?:[/?#]|$)",
     r"/photos/(?:pfbid[\w-]+|[^\s?#]+)(?:[/?#]|$)",
     r"/photo(?:\.php)?\?[^#]*fbid=\d+",
+    r"[?&]story_fbid=\d+",
     r"facebook\.com/pfbid[\w-]+",
 ]
 POST_LINK_SKIP = {"permalink.php", "photo.php", "watch", "login.php", "home.php"}
@@ -793,19 +846,29 @@ def is_post_link(h):
 
 # JavaScript: collect result cards from the LIVE search page. Every anchor in
 # the main column is examined; each card contributes its full visible text and
-# every href inside it. A card qualifies when any href is post-shaped.
+# every href inside it. A card qualifies when its own TIMESTAMP ANCHOR (or
+# any href inside it) is post-shaped. The timestamp anchor is the verified
+# post-specific element: Facebook anchors every post's timestamp to the
+# post's own permalink, so it is preferred over any other link in the card.
 CARD_COLLECT_JS = r"""() => {
     const main = document.querySelector("[role='main']") || document.body;
     const out = [];
     const seenCards = new Set();
     const seenIdent = new Set();
+    // Post-shaped URLs - every current permalink form. Verified shapes:
+    // /posts/<id>, /videos/<id>, /reel/<id>, /photos/<a.b.c>,
+    // permalink.php + story.php with story_fbid, photo(.php)? with fbid,
+    // any URL carrying story_fbid, pfbid... anywhere on the facebook host.
     const postish = (h) => {
         if (!h) return false;
         return /permalink\.php\?[^#]*story_fbid=\d+/.test(h)
+            || /\/story\.php\?[^#]*story_fbid=\d+/.test(h)
             || /\/posts\/(pfbid[\w-]+|\d+)(?:[/?#]|$)/.test(h)
             || /\/videos\/(pfbid[\w-]+|\d+)(?:[/?#]|$)/.test(h)
+            || /\/reel\/(pfbid[\w-]+|\d+)(?:[/?#]|$)/.test(h)
             || /\/photos\/(pfbid[\w-]+|[^\s?#]+)(?:[/?#]|$)/.test(h)
             || /\/photo(?:\.php)?\?[^#]*fbid=\d+/.test(h)
+            || /[?&]story_fbid=\d+/.test(h)
             || /facebook\.com\/pfbid[\w-]+/.test(h);
     };
     const skip = new Set(["permalink.php","photo.php","watch","login.php",
@@ -823,7 +886,8 @@ CARD_COLLECT_JS = r"""() => {
         const slug = (path.split("/")[1] || "").toLowerCase();
         if (!slug || skip.has(slug)) return null;
         if (path.includes("/posts/") || path.includes("/videos/") ||
-            path.includes("/photos/") || path.includes("/permalink.php")) return null;
+            path.includes("/photos/") || path.includes("/reel/") ||
+            path.includes("/permalink.php") || path.includes("/story.php")) return null;
         const name = (a.innerText || "").trim().split("\n")[0].trim().slice(0, 120);
         return {url: u.origin + path, name: name || slug};
     };
@@ -862,16 +926,34 @@ CARD_COLLECT_JS = r"""() => {
                            .map(x => x.href).slice(0, 100);
         const pairs = Array.from(card.querySelectorAll("a[href]")).map(x => ({
             href: x.href, text: (x.innerText || "").trim().slice(0, 200)})).slice(0, 100);
-        const post = hrefs.find(postish) || (postish(a.href) ? a.href : null);
-        const author = authorOf(card);
         const tsel = card.querySelector("[data-utime]");
         let ts = null;
+        let ts_href = null;
         if (tsel) {
             const v = parseInt(tsel.getAttribute("data-utime"), 10);
             if (v > 1000000000) ts = v;
+            // The timestamp anchor is the post's OWN permalink control - a
+            // verified post-specific element, never an arbitrary link.
+            const ta = tsel.closest ? tsel.closest("a[href]") : null;
+            if (ta) {
+                const raw = ta.getAttribute("href");
+                if (raw) {
+                    try { ts_href = new URL(raw, location.href).href; } catch (e) { ts_href = null; }
+                }
+            }
         }
         const tsLabel = tsel ? (tsel.textContent || "").trim().slice(0, 80) : null;
         const text = (card.innerText || "").slice(0, 8000);
+        // PERMALINK RESOLUTION, in order of trust:
+        //   1) the card's own timestamp anchor (verified post-specific)
+        //   2) any post-shaped href inside the card
+        let post = null;
+        if (ts_href && postish(ts_href)) post = ts_href;
+        if (!post) {
+            const ph = hrefs.find(postish);
+            if (ph) post = ph;
+        }
+        const author = authorOf(card);
         // STABLE IDENTITY: a verified post permalink when available, otherwise
         // a deterministic fingerprint of author URL + timestamp + normalized
         // text. Never random, never changes between collection cycles.
@@ -884,7 +966,7 @@ CARD_COLLECT_JS = r"""() => {
         const sid = hash(identity);
         card.setAttribute("data-fbsid", sid);   // for per-card scoping later
         out.push({sid: sid, identity: identity, text: text,
-                  hrefs: hrefs, pairs: pairs, post: post,
+                  hrefs: hrefs, pairs: pairs, post: post, ts_href: ts_href,
                   author_name: author.name, author_url: author.url,
                   ts: ts, ts_label: tsLabel});
     }
@@ -990,8 +1072,10 @@ def _esc(s):
     return htmlmod.escape(str(s if s is not None else ""))
 
 
-def write_post_reports(uniq, diag, out, stamp):
+def write_post_reports(uniq, partials, diag, out, stamp):
     """Write full JSON + TXT + HTML reports for the posts search.
+    uniq      = fully verified qualifying posts (counted toward --max)
+    partials  = unverified card-only / date-unverified records (never counted)
     Returns (json_path, txt_path, html_path)."""
     out = Path(out)
     json_path = out / f"results_{stamp}.json"
@@ -999,7 +1083,7 @@ def write_post_reports(uniq, diag, out, stamp):
     html_path = out / f"results_{stamp}.html"
 
     # ---- JSON: complete structured data ----
-    json_path.write_text(json.dumps({"results": uniq, "_diag": diag},
+    json_path.write_text(json.dumps({"results": uniq, "partials": partials, "_diag": diag},
                                     indent=2, ensure_ascii=False), encoding="utf-8")
 
     # ---- TXT: one consolidated, complete list ----
@@ -1013,13 +1097,17 @@ def write_post_reports(uniq, diag, out, stamp):
     lines.append(f"search url: {diag.get('search_url', '')}")
     lines.append(f"status: {status_word}")
     lines.append(f"generated: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-    lines.append(f"candidates inspected: {diag.get('candidates_inspected', 0)}"
-                 f" (limit {diag.get('inspection_limit', 0)})"
-                 f"   qualifying results: {len(uniq)}")
+    lines.append(f"candidates discovered: {diag.get('result_cards_detected', 0)}"
+                 f"   unique candidates: {diag.get('unique_candidates', 0)}")
+    lines.append(f"candidates opened: {diag.get('candidates_inspected', 0)}"
+                 f" (safety limit {diag.get('inspection_limit', 0)})"
+                 f"   posts fully extracted: {diag.get('posts_fully_extracted', 0)}")
+    lines.append(f"VERIFIED qualifying results: {len(uniq)}"
+                 + (f"   UNVERIFIED partials: {len(partials)}" if partials else ""))
     lines.append("=" * 72)
     for i, r in enumerate(uniq, 1):
         lines.append("")
-        lines.append(f"--- RESULT {i} ---")
+        lines.append(f"--- RESULT {i} (verified) ---")
         lines.append(f"author:      {r.get('author') or '(unknown)'}")
         if r.get("author_url"):
             lines.append(f"author url:  {r['author_url']}")
@@ -1038,6 +1126,32 @@ def write_post_reports(uniq, diag, out, stamp):
                 lines.append(f"  - {l.get('url')}{label}")
         lines.append("full text:")
         lines.append(r.get("text") or "(no text captured)")
+    if partials:
+        lines.append("")
+        lines.append("=" * 72)
+        lines.append(f"UNVERIFIED PARTIAL RESULTS - {len(partials)} card(s) below are NOT")
+        lines.append("counted toward your requested number: each post could not be")
+        lines.append("opened and verified. No permalink, author, date or full text is")
+        lines.append("ever manufactured.")
+        lines.append("=" * 72)
+        for i, r in enumerate(partials, 1):
+            lines.append("")
+            lines.append(f"--- PARTIAL {i} (UNVERIFIED - do not count) ---")
+            lines.append(f"reason:      {r.get('_partial_reason', 'unverified')}")
+            lines.append(f"author:      {r.get('author') or '(unknown)'}")
+            if r.get("author_url"):
+                lines.append(f"author url:  {r['author_url']}")
+            lines.append(f"posted:      {r.get('date') or 'unknown'}"
+                         + (f"  (label: {r.get('date_label')})" if r.get("date_label") else ""))
+            lines.append(f"permalink:   (none - post never opened)")
+            lines.append(f"match:       {r.get('match_type')} -> {r.get('match_evidence')}")
+            lines.append(f"date filter: {r.get('date_filter_status', 'n/a')}")
+            for w in r.get("warnings", []):
+                lines.append(f"WARNING:     {w}")
+            lines.append("card preview text:")
+            lines.append((r.get("text") or "(no text captured)")[:1500])
+            if len(r.get("text") or "") > 1500:
+                lines.append("... [preview truncated]")
     txt_path.write_text("\n".join(lines), encoding="utf-8")
 
     # ---- HTML: clickable, clearly separated posts ----
@@ -1066,6 +1180,25 @@ def write_post_reports(uniq, diag, out, stamp):
             + f'</div><div class="txt">{text_html}</div>'
             + (f'<h3>External links</h3><ul>{ext_html}</ul>' if ext_html else "")
             + "</article>")
+    partial_cards = []
+    for i, r in enumerate(partials, 1):
+        warn_html = "".join(f'<div class="warn">&#9888; {_esc(w)}</div>'
+                            for w in r.get("warnings", []))
+        reason_html = f'<div class="warn">&#9888; {_esc(r.get("_partial_reason", "unverified"))}</div>'
+        author_url = r.get("author_url") or ""
+        author_html = (f'<a href="{_esc(author_url)}">{_esc(r.get("author"))}</a>'
+                       if author_url else _esc(r.get("author") or "(unknown)"))
+        text_html = _esc((r.get("text") or "")[:2000]).replace("\n", "<br>")
+        partial_cards.append(
+            f'<article class="partial"><h2>#{i} &mdash; UNVERIFIED PARTIAL</h2>'
+            f'{reason_html}'
+            f'<div class="meta">&#128100; author: {author_html}'
+            + f'<br>&#128197; posted: {_esc(r.get("date") or "unknown")}'
+            + f'<br>&#127919; preview match: {_esc(str(r.get("match_type", "")))}'
+              f' &rarr; {_esc(str(r.get("match_evidence", ""))[:200])}'
+            + f'<br>&#128197; date filter: {_esc(str(r.get("date_filter_status", "n/a")))}'
+            + warn_html
+            + f'</div><div class="txt">{text_html}</div></article>')
     page = (
         "<!doctype html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
@@ -1074,15 +1207,22 @@ def write_post_reports(uniq, diag, out, stamp):
         "background:#0b1220;color:#e6edf7;margin:0;padding:28px 14px 60px}"
         "main{max-width:860px;margin:auto;display:grid;gap:18px}"
         "article{background:#111c33;border:1px solid #1f2c4d;border-radius:14px;padding:20px}"
+        "article.partial{background:#241a10;border:1px solid #4d3a1f}"
         "h1{font-size:20px}h2{font-size:16px;margin:0 0 8px}a{color:#38bdf8}"
         ".meta{color:#8ea0bf;font-size:13px;margin-bottom:10px}"
         ".warn{color:#fbbf24;font-size:13px;margin-top:4px}"
         ".lt{color:#8ea0bf;font-size:12px}"
         "ul{margin:6px 0 0;padding-left:20px}</style></head><body><main>"
         f"<h1>&#128221; Facebook posts - {_esc(diag.get('keyword', ''))}</h1>"
-        f"<p class='meta'>{len(uniq)} result(s) &middot; {_esc(status_word)}"
+        f"<p class='meta'>{len(uniq)} verified result(s)"
+        + (f" &middot; {len(partials)} unverified partial(s)" if partials else "")
+        + f" &middot; {_esc(status_word)}"
         f" &middot; generated {datetime.now().strftime('%Y-%m-%d %H:%M')}</p>"
-        + "".join(cards) + "</main></body></html>")
+        + "".join(cards)
+        + (f"<h1 style='font-size:17px;color:#fbbf24'>&#9888; UNVERIFIED PARTIALS - not counted toward your requested number</h1>"
+           if partial_cards else "")
+        + "".join(partial_cards)
+        + "</main></body></html>")
     html_path.write_text(page, encoding="utf-8")
     return json_path, txt_path, html_path
 
@@ -1180,7 +1320,7 @@ async def extract_post(page, url):
         ts = None
         try:
             times = await scope.evaluate(
-                "s => Array.from(s.querySelectorAll('[data-utime']))"
+                "s => Array.from(s.querySelectorAll('[data-utime]'))"
                 ".map(e => e.getAttribute('data-utime'))")
             for t in times or []:
                 try:
@@ -1206,7 +1346,7 @@ async def extract_post(page, url):
             _diag_bump("date_found")
             try:
                 labels = await scope.evaluate(
-                    "s => Array.from(s.querySelectorAll('[data-utime']))"
+                    "s => Array.from(s.querySelectorAll('[data-utime]'))"
                     ".map(e => (e.textContent || '').trim())")
                 for lab in labels or []:
                     if lab:
@@ -1252,9 +1392,12 @@ async def extract_post(page, url):
         rec["warnings"].append("extraction error: " + str(e)[:100])
     return rec
 
+
 def _card_record(card, ev):
-    """A card WITHOUT a post permalink is still a real search result: keep
-    its card-level data (never open an arbitrary link to 'complete' it)."""
+    """A card WITHOUT a post permalink. Since v16 this is ONLY ever used for
+    UNVERIFIED PARTIALS: card-level data is kept (never opening an arbitrary
+    link to 'complete' it), clearly labeled, and NEVER counted toward the
+    requested number of fully verified results."""
     ts = card.get("ts")
     return {"url": None, "type": "post", "post": True,
             "name": card.get("author_name"),
@@ -1272,20 +1415,120 @@ def _card_record(card, ev):
             "match_type": ev["type"], "match_evidence": ev["evidence"],
             "card_only": True}
 
+# ------------------------------------------------------------------
+# v16: verified permalink resolution + verified-only acceptance
+# ------------------------------------------------------------------
+async def _timestamp_permalink(page, sid):
+    """Read the href of the card's OWN timestamp anchor ([data-utime]'s
+    closest link). That element is post-specific by construction: Facebook
+    anchors every post's timestamp to the post's own permalink. Returns the
+    absolutized href ONLY when it verifies as a post-shaped URL - never an
+    arbitrary/profile/external link."""
+    if not sid:
+        return None
+    try:
+        href = await page.evaluate(
+            "(sid) => { const c = document.querySelector(`[data-fbsid='${sid}']`);"
+            " if (!c) return null;"
+            " const t = c.querySelector('[data-utime]'); if (!t) return null;"
+            " const a = t.closest ? t.closest('a[href]') : null; if (!a) return null;"
+            " return a.getAttribute('href'); }", sid)
+    except Exception:
+        return None
+    if not href:
+        return None
+    if href.startswith("/"):
+        href = "https://www.facebook.com" + href
+    return href if is_post_link(href) else None
+
+
+async def _open_via_timestamp_click(page, sid):
+    """Last-resort, still verified: click the card's timestamp control (the
+    only post-specific interactive element in the card) and read the URL the
+    browser lands on. The result is used ONLY when that URL verifies as a
+    post-shaped permalink; anything else is discarded and we navigate back."""
+    if not sid:
+        return None
+    before = page.url
+    try:
+        clicked = bool(await page.evaluate(
+            "(sid) => { const c = document.querySelector(`[data-fbsid='${sid}']`);"
+            " if (!c) return false; const t = c.querySelector('[data-utime]');"
+            " if (!t) return false; const a = t.closest ? t.closest('a[href]') : null;"
+            " if (!a) return false; a.click(); return true; }", sid))
+        if not clicked:
+            return None
+        await asyncio.sleep(2.5)
+        url = page.url
+        if url != before and is_post_link(url):
+            return url
+        return None
+    except Exception:
+        return None
+    finally:
+        try:
+            if page.url != before:
+                await page.go_back(wait_until="domcontentloaded", timeout=15000)
+                await asyncio.sleep(0.8)
+        except Exception:
+            pass
+
+
+def _accept_opened_post(rec, full_ev, s_date, u_date, qualifying, partials):
+    """Single verdict point for an OPENED post. Returns:
+      "qualifying" - fully verified: keyword evidence + date (when a date
+                     filter is selected) both check out -> counts toward --max.
+      "partial"    - the post was opened but something is unverifiable
+                     (keyword absent is NOT partial - that's a reject; only an
+                     unverifiable DATE with a date filter selected lands here).
+                     Saved clearly labeled, NEVER counted toward --max.
+      "rejected"   - failed the keyword or date filter."""
+    date_filter_active = (s_date is not None or u_date is not None)
+    if full_ev is None:
+        _diag_bump("rejected_no_keyword_match")
+        return "rejected"
+    rec["match_type"] = full_ev["type"]
+    rec["match_evidence"] = full_ev["evidence"]
+    dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
+    rec["date_filter_status"] = dfs
+    if dfs == "outside_range":
+        _diag_bump("rejected_date")
+        return "rejected"
+    if dfs == "unknown_date_kept" and date_filter_active:
+        # The post was opened but its publication date cannot be proven - with
+        # a date filter selected it must NOT count as a verified match.
+        _diag_bump("unverified_date_kept")
+        rec["_partial_reason"] = ("publication date unverified (no [data-utime] "
+                                  "found) - excluded from the verified count")
+        partials.append(rec)
+        return "partial"
+    rec.pop("_partial_reason", None)
+    _diag_bump("keyword_matches")
+    if full_ev["type"] in ("text", "fuzzy_text"):
+        _diag_bump("keyword_matches_text")
+    else:
+        _diag_bump("keyword_matches_url")
+    if date_filter_active:
+        _diag_bump("verified_date_matches")
+    qualifying.append(rec)
+    return "qualifying"
+
 
 async def scrape_posts(args, out):
-    """Keyword POST search - ITERATIVE workflow.
+    """Keyword POST search - ITERATIVE workflow, VERIFIED RESULTS ONLY.
        Candidates are processed as they are discovered:
-       identify -> per-card See More expansion -> card links + decoded
-       Facebook-redirect destinations -> open the verified permalink when
-       necessary -> full post extraction -> keyword match against the
-       COMPLETE evidence -> date filter -> save -> check the requested count.
-       The search stops the moment `max_posts` qualifying results exist -
-       it never keeps scrolling to 200 candidates after the count is met.
-       --inspect-max stays a SAFETY limit on opened candidates, never the goal.
-       Only NEWLY DISCOVERED UNIQUE candidates count as feed progress: a
-       See More click must never reset the feed stagnation counter.
-       Exit code: 0 complete / 2 incomplete (partial results still saved)."""
+       identify -> per-card See More expansion -> resolve a VERIFIED permalink
+       (card post link, else the timestamp anchor, else a verified timestamp
+       click) -> OPEN the post -> full post extraction -> keyword match
+       against the COMPLETE evidence -> date verification -> qualifying.
+       Cards that cannot be opened become UNVERIFIED PARTIALS: saved and
+       labeled, but NEVER counted toward --max and NEVER able to trigger
+       requested_count_reached. --max N provably means N fully opened, fully
+       verified posts. --inspect-max stays a SAFETY limit on opened
+       candidates, never the goal. Only NEWLY DISCOVERED UNIQUE candidates
+       count as feed progress: a See More click must never reset the
+       stagnation counter.
+       Exit code: 0 complete / 2 incomplete (results still saved)."""
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     DIAG["mode"] = "posts"
@@ -1316,6 +1559,7 @@ async def scrape_posts(args, out):
     DIAG["inspection_limit"] = inspect_max
     s_date = since.date() if since is not None else None
     u_date = until.date() if until is not None else None
+    date_filter_active = (s_date is not None or u_date is not None)
 
     browser = None
     try:
@@ -1368,7 +1612,8 @@ async def scrape_posts(args, out):
 
             # ── ITERATIVE loop: collect -> process new unique cards -> scroll ──
             cards, order = {}, []
-            qualifying = []
+            qualifying = []      # FULLY VERIFIED posts - the only things that count toward --max
+            partials = []        # UNVERIFIED partials - saved + labeled, NEVER counted
             inspected = 0
             scrolls = 0
             stagnant = 0
@@ -1402,6 +1647,8 @@ async def scrape_posts(args, out):
                             old["pairs"] = c.get("pairs", old.get("pairs", []))
                             old["ts"] = c.get("ts") or old.get("ts")
                             old["ts_label"] = c.get("ts_label") or old.get("ts_label")
+                            old["ts_href"] = c.get("ts_href") or old.get("ts_href")
+                            old["post"] = c.get("post") or old.get("post")
                             old["author_name"] = c.get("author_name") or old.get("author_name")
                             old["author_url"] = c.get("author_url") or old.get("author_url")
                             old["sid"] = c.get("sid") or old.get("sid")
@@ -1415,7 +1662,7 @@ async def scrape_posts(args, out):
                 stagnant = 0 if added else stagnant + 1
 
                 # ---- process every newly discovered unique card, in order ----
-                for ident in order:
+                for ident in list(order):
                     if len(qualifying) >= max_posts or inspected >= inspect_max:
                         break
                     if ident in processed:
@@ -1445,69 +1692,76 @@ async def scrape_posts(args, out):
                         except Exception:
                             pass
 
-                    # 2) Card-level evidence: expanded visible text + card
-                    #    links + decoded Facebook-redirect destinations.
-                    hrefs = with_redirect_targets(card.get("hrefs", []))
-                    ev = match_evidence(card.get("text", ""), hrefs, args.query)
+                    # 2) Resolve a VERIFIED post permalink:
+                    #    a) post-shaped link collected with the card
+                    #    b) the card's own TIMESTAMP ANCHOR href
+                    #    c) click the timestamp control; use the landing URL
+                    #       only when it verifies as post-shaped
+                    #    Arbitrary links / author profiles / external URLs are
+                    #    NEVER opened as posts.
+                    post_url = card.get("post")
+                    if not post_url:
+                        ts_href = card.get("ts_href")
+                        if not (ts_href and is_post_link(ts_href)) and sid:
+                            ts_href = await _timestamp_permalink(page, sid)
+                        if ts_href and is_post_link(ts_href):
+                            post_url = ts_href
+                    if not post_url and sid and (card.get("ts") or card.get("ts_label")):
+                        clicked_url = await _open_via_timestamp_click(page, sid)
+                        if clicked_url:
+                            post_url = clicked_url
+                            console.print(f"  [dim]permalink recovered via timestamp click: {clicked_url[:80]}[/dim]")
 
-                    # 3) Open the verified post permalink when necessary
-                    #    (a collapsed preview without the keyword is NOT proof
-                    #    the post doesn't contain it).
-                    if card.get("post"):
-                        rec = await extract_post(tab, card["post"])
+                    if post_url:
+                        rec = await extract_post(tab, post_url)
                         inspected += 1
                         _diag_bump("candidates_inspected")
-                        _diag_bump("posts_fully_extracted")
-                        console.print(f"  [{inspected}/{inspect_max}] {card['post'][:80]}"
-                                      + (" (card matched)" if ev else " (card no match - opening to verify)"))
+                        if not rec.get("error"):
+                            _diag_bump("posts_fully_extracted")
                         full_hrefs = with_redirect_targets(
                             (rec.get("all_hrefs") or []) +
                             [l.get("url") for l in (rec.get("external_links") or [])])
                         full_ev = match_evidence(rec.get("text"), full_hrefs, args.query)
-                        if full_ev is None:
-                            _diag_bump("rejected_no_keyword_match")
-                            await human_pause(1.0, 2.0)
-                            continue
-                        dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
-                        rec["date_filter_status"] = dfs
-                        if dfs == "outside_range":
-                            _diag_bump("rejected_date")
-                            await human_pause(1.0, 2.0)
-                            continue
-                        rec["match_type"] = full_ev["type"]
-                        rec["match_evidence"] = full_ev["evidence"]
-                        _diag_bump("keyword_matches")
-                        if full_ev["type"] in ("text", "fuzzy_text"):
-                            _diag_bump("keyword_matches_text")
-                        else:
-                            _diag_bump("keyword_matches_url")
-                        qualifying.append(rec)
-                        await human_pause(1.5, 3.0)
+                        verdict = _accept_opened_post(rec, full_ev, s_date, u_date,
+                                                      qualifying, partials)
+                        note = {"qualifying": "VERIFIED match - counts toward your total",
+                                "partial": "PARTIAL - opened but unverified, not counted",
+                                "rejected": "no match"}[verdict]
+                        console.print(f"  [{inspected}/{inspect_max}] opened {post_url[:80]} -> {note}"
+                                      + ("" if full_ev is None else f" ({full_ev['type']})"))
+                        await human_pause(1.0, 2.0)
                         continue
 
-                    # 4) Card without a verified permalink: keep card-level
-                    #    data only, matched against the complete card evidence.
+                    # 3) No verified way to open this post -> card-only
+                    #    UNVERIFIED PARTIAL. It is saved (clearly labeled) but
+                    #    can NEVER count toward --max.
+                    hrefs = with_redirect_targets(card.get("hrefs", []))
+                    ev = match_evidence(card.get("text", ""), hrefs, args.query)
                     if ev is None:
                         _diag_bump("rejected_no_keyword_match")
                         continue
                     rec = _card_record(card, ev)
+                    rec["_partial_reason"] = ("no post permalink exposed and no verified "
+                                              "post-specific control could open it - "
+                                              "card-level preview only, post never opened")
                     dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
                     rec["date_filter_status"] = dfs
                     if dfs == "outside_range":
                         _diag_bump("rejected_date")
                         continue
-                    _diag_bump("keyword_matches")
-                    if ev["type"] in ("text", "fuzzy_text"):
-                        _diag_bump("keyword_matches_text")
-                    else:
-                        _diag_bump("keyword_matches_url")
+                    if dfs == "unknown_date_kept" and date_filter_active:
+                        rec["_partial_reason"] += ("; publication date unverified "
+                                                   "(excluded from the verified count)")
+                        _diag_bump("unverified_date_kept")
+                    partials.append(rec)
                     _diag_bump("card_only_records")
                     _diag_bump("permalink_unknown")
+                    _diag_bump("unverified_keyword_matches")
                     if rec.get("author"):
                         _diag_bump("author_found")
                     if rec.get("timestamp"):
                         _diag_bump("date_found")
-                    qualifying.append(rec)
+                    console.print(f"  [yellow]card-only partial kept (never counted): {ident[:60]}[/yellow]")
 
                 if len(qualifying) >= max_posts or inspected >= inspect_max:
                     break
@@ -1531,8 +1785,8 @@ async def scrape_posts(args, out):
                 except Exception:
                     pass
                 console.print(f"  scroll {scrolls + 1}: {len(cards)} unique candidates,"
-                              f" {len(qualifying)}/{max_posts} qualifying,"
-                              f" {inspected} inspected"
+                              f" {len(qualifying)}/{max_posts} verified qualifying,"
+                              f" {len(partials)} partials, {inspected} opened"
                               f"  [containers: {DIAG.get('result_containers', 0)},"
                               f" anchors: {DIAG.get('anchors_total', 0)}]")
                 await page.mouse.wheel(0, 3200)
@@ -1613,9 +1867,20 @@ async def scrape_posts(args, out):
             continue
         seen_post_keys.add(k)
         uniq.append(r)
+    seen_part_keys = set()
+    partials_u = []
+    for r in partials:
+        k = r.get("post_permalink") or r.get("url") or \
+            f"{r.get('author')}|{r.get('timestamp')}|{(r.get('text') or '')[:60]}"
+        if k in seen_part_keys:
+            continue
+        seen_part_keys.add(k)
+        partials_u.append(r)
     uniq.sort(key=lambda r: (r.get("timestamp") or 0), reverse=True)
+    partials_u.sort(key=lambda r: (r.get("timestamp") or 0), reverse=True)
 
     DIAG["qualifying_results"] = len(uniq)
+    DIAG["partial_results"] = len(partials_u)
     DIAG["inspection_limit_reached"] = inspected >= inspect_max and len(uniq) < max_posts
     if len(uniq) >= max_posts:
         DIAG["search_incomplete"] = False
@@ -1643,20 +1908,22 @@ async def scrape_posts(args, out):
         DIAG["stop_reason"] = "limited_candidates"
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    json_path, txt_path, html_path = write_post_reports(uniq, DIAG, out, stamp)
+    json_path, txt_path, html_path = write_post_reports(uniq, partials_u, DIAG, out, stamp)
 
     if DIAG.get("stop_reason") == "requested_count_reached":
-        console.print(f"[green]Stopped: reached the requested {max_posts} qualifying results"
-                      f" after {inspected} inspections and {scrolls} scrolls.[/green]")
-    console.print(f"\n[green]Kept {len(uniq)} qualifying posts after inspecting"
+        console.print(f"[green]Stopped: reached the requested {max_posts} fully VERIFIED posts"
+                      f" after opening {inspected} candidates and {scrolls} scrolls.[/green]")
+    console.print(f"\n[green]Kept {len(uniq)} fully verified posts after opening"
                   f" {inspected} candidates (safety limit {inspect_max}, wanted {max_posts}).[/green]")
+    if partials_u:
+        console.print(f"[yellow]{len(partials_u)} unverified card-only/date-unverified partial(s)"
+                      f" saved separately - they never count toward your requested number.[/yellow]")
     if DIAG["search_incomplete"]:
-        console.print(f"[yellow]Search incomplete: {DIAG['incomplete_reason']} -"
-                      f" returning the {len(uniq)} that qualified (partial, clearly labeled)."
-                      " Increase --inspect-max or broaden the keyword/date range.[/yellow]")
+        console.print(f"[yellow]Search incomplete: {DIAG['incomplete_reason']} - returning the {len(uniq)}"
+                      f" verified result(s) plus {len(partials_u)} clearly-labeled partial(s).[/yellow]")
     elif DIAG["search_complete_partial"]:
-        console.print("[yellow]Complete search, but Facebook's feed was exhausted before"
-                      f" your requested count - {len(uniq)} delivered (partial by source, not by failure)."
+        console.print("[yellow]Complete search, but Facebook's feed was exhausted before your"
+                      f" requested count - {len(uniq)} verified delivered (partial by source, not by failure)."
                       f" Stop reason: {DIAG.get('stop_reason', '')}.[/yellow]")
     _print_diag()
     console.print(f"Saved:\n  {json_path}\n  {txt_path}\n  {html_path}")
@@ -1719,7 +1986,7 @@ def _print_diag():
         f"restriction indicator: {d.get('restriction', '(none)')}",
         f"feed exhausted (end-of-results detected): {d.get('feed_exhausted', False)}",
         f"scrolls performed: {d.get('scrolls_performed', 0)}",
-        f"candidates inspected (opened): {d['candidates_inspected']} (safety limit {d['inspection_limit']})",
+        f"candidates OPENED (extract_post): {d['candidates_inspected']} (safety limit {d['inspection_limit']})",
         f"posts fully extracted: {d.get('posts_fully_extracted', 0)}",
         f"anchors extracted: {d['anchors_extracted']}",
         f"urls -> post:{d['post_urls']} profile:{d['profile_urls']} page:{d['page_urls']} "
@@ -1729,13 +1996,17 @@ def _print_diag():
         f"failed {d['see_more_failed']} / expanded {d['see_more_expanded']}",
         f"posts fully expanded: {d['posts_expanded']}   still truncated: {d['still_truncated']}",
         f"authors identified: {d.get('author_found', 0)}   dates extracted: {d.get('date_found', 0)}",
-        f"cards without post permalink (kept, card-level): {d.get('permalink_unknown', 0)}",
-        f"keyword matches: {d['keyword_matches']}"
+        f"VERIFIED keyword matches (opened posts): {d['keyword_matches']}"
         f"   (in text: {d.get('keyword_matches_text', 0)}, in URLs/destinations: {d.get('keyword_matches_url', 0)})",
+        f"unverified preview matches (card-only partials): {d.get('unverified_keyword_matches', 0)}",
+        f"VERIFIED date matches: {d.get('verified_date_matches', 0)}"
+        f"   unverified-date partials: {d.get('unverified_date_kept', 0)}",
+        f"cards without post permalink: {d.get('permalink_unknown', 0)}"
+        f"   card-only partial results: {d.get('partial_results', 0)} (NEVER counted toward --max)",
         f"no-match rejects: {d['rejected_no_keyword_match']}",
         f"rejected by filter -> date:{d['rejected_date']} country:{d['rejected_country']} "
         f"age:{d['rejected_age']} activity:{d['rejected_activity']}",
-        f"qualifying results returned: {d['qualifying_results']}",
+        f"FULLY QUALIFYING (verified) results returned: {d['qualifying_results']}",
         f"inspection limit reached: {d['inspection_limit_reached']}",
         f"stop reason: {d.get('stop_reason', '')}",
         f"complete search, fewer than requested: {d.get('search_complete_partial', False)}",
@@ -2004,8 +2275,8 @@ def main():
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted by user (Ctrl+C). Session files are safe.[/yellow]")
         rc = 130
-    # Honest exit codes: 0 = complete, 2 = incomplete search (partial results
-    # were still saved), 1 = unexpected crash, 130 = Ctrl+C.
+    # Honest exit codes: 0 = complete, 2 = incomplete search (results were
+    # still saved), 1 = unexpected crash, 130 = Ctrl+C.
     sys.exit(rc)
 
 

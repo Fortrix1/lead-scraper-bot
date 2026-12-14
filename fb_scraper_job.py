@@ -6,17 +6,22 @@ fb_scraper.py as a subprocess (it needs the saved fb_state.json login session
 and a real browser), then read the newest results_*.json and report the
 leads back to Telegram in batches + the JSON file as a document.
 
-v13 changes (matches the rewritten fb_scraper.py):
-  * The results JSON is now {"results": [...], "_diag": {...}} - both shapes
-    (old plain list, new dict) are accepted.
+v14 changes (matches the rewritten fb_scraper.py):
+  * The results JSON is now {"results": [...], "partials": [...], "_diag": {...}}
+    (older shapes: plain list, or dict without "partials" - all accepted).
   * --inspect-max is forwarded from the job payload (default 200) - this is
     the CANDIDATE inspection limit, separate from --max (qualifying results).
   * The diagnostics block (_diag) is summarised in Telegram: how many cards
-    were seen, how many candidates inspected, why the search stopped
-    (limit reached / Facebook exposed fewer / no keyword match), so a short
-    result is never mistaken for a finished search.
+    were seen, how many candidates were OPENED, how many fully verified
+    keyword/date matches qualified, how many unverified card-only partials
+    were saved separately, and why the search stopped (limit reached /
+    Facebook exposed fewer / no keyword match), so a short result is never
+    mistaken for a finished search.
   * Post cards show WHY a post matched (match_type + evidence) and the
     author's profile separately from the post permalink.
+  * PARTIALS ARE NEVER SOLD AS RESULTS: unverified card-only records travel
+    in their own "partials" list and are delivered under a clearly-labeled
+    header - they can never inflate the qualifying count.
 """
 import asyncio, glob, html as htmlmod, json, os, socket, subprocess, sys, time
 from urllib.parse import quote_plus
@@ -70,6 +75,24 @@ def post_card(r, n):
     return "\n".join(lines)
 
 
+def partial_card(r, n):
+    """One unverified card-only partial - always clearly labeled so it can
+    never be mistaken for a delivered lead."""
+    lines = [f"{n}. ⚠️ UNVERIFIED card preview (not a delivered lead)"]
+    if r.get("_partial_reason"):
+        lines.append(f"   why: {r['_partial_reason']}")
+    if r.get("author"):
+        lines.append(f"   👤 {r['author']}")
+    if r.get("date"):
+        lines.append(f"   🕒 posted: {r['date']}")
+    lines.append(f"   🎯 preview match: {r.get('match_type')} -> {str(r.get('match_evidence'))[:120]}")
+    if r.get("text"):
+        lines.append("   💬 " + str(r["text"])[:600])
+        if len(str(r["text"])) > 600:
+            lines.append("   ✂️ preview truncated — full card text in the attached JSON")
+    return "\n".join(lines)
+
+
 def card(r, n):
     if r.get("post"):
         return post_card(r, n)
@@ -97,7 +120,7 @@ def card(r, n):
     return "\n".join(lines)
 
 
-def _diag_summary(diag, kept_count):
+def _diag_summary(diag, kept_count, partial_count=0):
     """One honest Telegram block about WHY a search ended the way it did -
     distinguishing completed / complete-but-partial / incomplete / failed."""
     if not diag:
@@ -109,11 +132,15 @@ def _diag_summary(diag, kept_count):
     cards = diag.get("result_cards_detected", 0)
     limit = diag.get("inspection_limit", 0)
     matched = diag.get("keyword_matches", 0)
-    parts = [f"🔎 diagnostics: {cards} cards seen, {inspected} candidates inspected"
-             f" (limit {limit}), {matched} keyword matches"]
+    parts = [f"🔎 diagnostics: {cards} cards seen, {inspected} candidates OPENED"
+             f" (limit {limit}), {matched} verified keyword matches"]
+    if partial_count:
+        parts.append(f"🧾 {partial_count} unverified partial result(s) — card previews whose posts "
+                     "could not be opened and verified. Saved separately in the JSON; "
+                     "NEVER counted toward your requested number.")
     if incomplete:
         why = {"inspection_limit_reached":
-                   f"inspected the full candidate limit ({limit}) - only {kept_count} qualified",
+                   f"opened the full candidate limit ({limit}) - only {kept_count} verified",
                "facebook_exposed_limited_candidates":
                    "Facebook stopped exposing more results before your count was reached",
                "results_not_loaded":
@@ -126,13 +153,13 @@ def _diag_summary(diag, kept_count):
                    "the keyword was not found in any result card's text or links",
                "internal_exception":
                    "the scraper hit an internal error mid-run"}.get(reason, reason)
-        parts.append(f"⚠️ search INCOMPLETE: {why}. Returning the {kept_count} that qualified"
+        parts.append(f"⚠️ search INCOMPLETE: {why}. Returning the {kept_count} verified"
                      + (" - raise the candidate limit to dig deeper." if reason == "inspection_limit_reached" else "."))
     elif partial:
         parts.append(f"✅ search COMPLETE (feed exhausted) - Facebook had no more results; "
-                     f"{kept_count} delivered against your requested count.")
+                     f"{kept_count} verified delivered against your requested count.")
     else:
-        parts.append(f"✅ search complete - {kept_count} qualifying results.")
+        parts.append(f"✅ search complete - {kept_count} verified qualifying results.")
     return "\n".join(parts)
 
 
@@ -168,8 +195,10 @@ def _session_help() -> str:
 def process_job(data):
     """Returns a status dict: {status, kept, results_file} where status is one of
     completed | complete_partial | incomplete | no_results | timeout_partial |
-    timeout | failed. maps_daemon.py prints THIS status next to the job line, so
-    rc=2 / crashed jobs are never reported as plain 'finished'."""
+    timeout | failed. 'kept' counts FULLY VERIFIED results only - unverified
+    partials travel separately and are never reported as delivered leads.
+    maps_daemon.py prints THIS status next to the job line, so rc=2 / crashed
+    jobs are never reported as plain 'finished'."""
     chat_id = str(data.get("chat_id", ""))
     print(f"  [fb] job received, chat_id={chat_id!r}, query={data.get('query')!r}")
     out = BASE_DIR / "fb_results"
@@ -273,8 +302,9 @@ def process_job(data):
     where = ("☁️ GitHub cloud" if on_github else f"🖥 this PC ({socket.gethostname()})")
     md.send_telegram(chat_id,
         f"📘 Facebook search started ({where}): {ftype} \"{data.get('query', '')}\"{ftxt} - "
-        "this drives a real browser, reads result-card content (text + real link "
-        "destinations), and keeps inspecting candidates until your count is filled. "
+        "this drives a real browser, OPENS each candidate post, and only counts "
+        "fully verified results toward your number. Card previews that cannot be "
+        "opened are saved separately as unverified partials and never counted. "
         "A few minutes...")
 
     before = set(glob.glob(str(out / "results_*.json")))
@@ -334,37 +364,64 @@ def process_job(data):
         md.send_telegram(chat_id, f"⚠️ Couldn't read the results file: {e}")
         return _finish("failed")
 
-    # Accept BOTH shapes: old plain list, new {"results": [...], "_diag": {...}}
+    # Accept ALL historical shapes: old plain list, v14 {"results", "_diag"},
+    # v16 {"results", "partials", "_diag"}.
     if isinstance(payload, dict):
         kept = payload.get("results") or []
+        partials = payload.get("partials") or []
         diag = payload.get("_diag") or {}
     else:
         kept = payload
+        partials = []
         diag = {}
 
     job_status = _status_from(diag, len(kept), timed_out=timed_out)
-    print(f"  [fb] job status: {job_status} ({len(kept)} kept)")
+    print(f"  [fb] job status: {job_status} ({len(kept)} verified kept,"
+          f" {len(partials)} unverified partials)")
 
     if not kept:
-        md.send_telegram(chat_id,
-            "0 leads passed your filters. Loosen the country / age / activity filters and try again."
-            + ("\n\n" + _diag_summary(diag, 0) if diag else ""))
+        msg = ("0 fully verified leads passed your filters. Loosen the country / age / "
+               "activity filters and try again.")
+        if partials:
+            msg += (f"\n\n🧾 {len(partials)} unverified partial result(s) (card previews only — "
+                    "the posts themselves could not be opened and verified) are saved in the "
+                    "attached JSON under \"partials\" and listed below.")
+        if diag:
+            msg += "\n\n" + _diag_summary(diag, 0, len(partials))
+        md.send_telegram(chat_id, msg)
+        if partials:
+            BATCH = 5
+            for i in range(0, len(partials), BATCH):
+                chunk = partials[i:i + BATCH]
+                pmsg = (f"🧾 UNVERIFIED PARTIALS — {len(partials)} card preview(s), "
+                        f"showing {i + 1}-{i + len(chunk)} (never counted as leads)")
+                for j, r in enumerate(chunk, i + 1):
+                    pmsg += "\n\n" + partial_card(r, j)
+                md.send_telegram(chat_id, pmsg)
+                time.sleep(1)
         return _finish(job_status)
 
-    print(f"  [fb] {len(kept)} lead(s) kept - sending to {chat_id}")
+    print(f"  [fb] {len(kept)} verified lead(s) + {len(partials)} partial(s) - sending to {chat_id}")
     incomplete = bool(diag.get("search_incomplete"))
     partial_complete = bool(diag.get("search_complete_partial")) and not incomplete
     partial_tag = "⚠️ PARTIAL — " if incomplete else \
         ("ℹ️ complete search, fewer matches than requested — " if partial_complete else "")
-    header = f"📘 {partial_tag}Facebook results — {len(kept)} lead(s) ({ftype})"
+    header = (f"📘 {partial_tag}Facebook results — {len(kept)} verified lead(s) ({ftype})"
+              + (f" + {len(partials)} unverified partial(s) saved separately" if partials else ""))
 
     # ── CONSOLIDATED OUTPUT: one compact ALL FOUND LINKS index first, then the
     #    full details list - no scrolling back through batches. ──
-    index_lines = [f"🔗 ALL FOUND LINKS — {len(kept)} post(s), one place, no scrolling back:"]
+    index_lines = [f"🔗 ALL FOUND LINKS — {len(kept)} verified post(s), one place, no scrolling back:"]
     for i, r in enumerate(kept, 1):
         link = r.get("post_permalink") or r.get("url") or "(no permalink)"
         author = r.get("author") or ""
         index_lines.append(f"{i}. {link}   {('— ' + author) if author else ''}".rstrip())
+    if partials:
+        index_lines.append("")
+        index_lines.append(f"🧾 unverified partials ({len(partials)} - not leads, see below):")
+        for i, r in enumerate(partials, 1):
+            link = r.get("post_permalink") or r.get("url") or "(no permalink - card preview only)"
+            index_lines.append(f"p{i}. {link}")
     md.send_telegram(chat_id, "\n".join(index_lines))
 
     BATCH = 5
@@ -376,17 +433,29 @@ def process_job(data):
         md.send_telegram(chat_id, msg)
         time.sleep(1)
 
+    # ── unverified partials: clearly labeled, never mixed with leads ──
+    if partials:
+        for i in range(0, len(partials), BATCH):
+            chunk = partials[i:i + BATCH]
+            pmsg = (f"🧾 UNVERIFIED PARTIAL RESULTS — card previews only, NOT counted "
+                    f"toward your requested number — {i + 1}-{i + len(chunk)} of {len(partials)}")
+            for j, r in enumerate(chunk, i + 1):
+                pmsg += "\n\n" + partial_card(r, j)
+            md.send_telegram(chat_id, pmsg)
+            time.sleep(1)
+
     # ── honest diagnostics: why the search ended (complete vs limit vs FB) ──
-    summary = _diag_summary(diag, len(kept))
+    summary = _diag_summary(diag, len(kept), len(partials))
     if summary:
         md.send_telegram(chat_id, summary)
 
     # ── deliver the complete reports: JSON (data) + TXT (readable) + HTML (clickable) ──
     stem = str(Path(new_files[-1]).with_suffix(""))
-    for path, cap in ((new_files[-1], f"Facebook results — {len(kept)} leads"
+    for path, cap in ((new_files[-1], f"Facebook results — {len(kept)} verified leads"
+                       + (f" + {len(partials)} unverified partials" if partials else "")
                        + (" (PARTIAL: search incomplete, see diagnostics)" if incomplete else "")
                        + " — full JSON incl. diagnostics"),
-                      (stem + ".txt", "Full TXT report — complete text of every post"),
+                      (stem + ".txt", "Full TXT report — complete text of every verified post + labeled partials"),
                       (stem + ".html", "Full HTML report — open in a browser, every link clickable")):
         if os.path.exists(path):
             try:

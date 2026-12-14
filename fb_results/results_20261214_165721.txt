@@ -1,0 +1,28 @@
+========================================================================
+FACEBOOK POSTS SEARCH - keyword: 'myshopify.com'
+search url: https://www.facebook.com/search/posts/?q=myshopify.com
+status: complete
+generated: 2026-12-14 16:57
+candidates inspected: 0 (limit 10)   qualifying results: 2
+========================================================================
+
+--- RESULT 1 ---
+author:      https://wambuilisafav-82.myshopify.com
+author url:  https://l.facebook.com/l.php
+posted:      unknown
+permalink:   (no permalink on card)
+match:       domain_in_url -> https://wambuilisafav-82.myshopify.com/?fbclid=IwZXh0bgNhZW0CMTAAcGRvZgFicmlkETFvMm9VSDc0WW45dW5JTmhQc3J0YwZhcHBfaWQQMjIyMDM5MTc4ODIwMDg5MgABH6IrgSmNpl4_L_NmCu--IGb2amsP9zaY2nS9vyDz9ILRPr57H2dP1ttwpHav_aem_TDW0Nki8gazlKW4LSsmZiw
+date filter: unknown_date_kept
+WARNING:     no post permalink on the card - card-level data only, not opened
+full text:
+Packing for a trip? Keep your jewelry together instead of loose in your bag. visit Lisa Favored Finds for more details at: https://wambuilisafav-82.myshopify.com
+
+--- RESULT 2 ---
+author:      (unknown)
+posted:      unknown
+permalink:   (no permalink on card)
+match:       text -> myshopify.com
+date filter: unknown_date_kept
+WARNING:     no post permalink on the card - card-level data only, not opened
+full text:
+hVsnGxDlCs.comFortrixPacking for a trip? Keep your jewelry together instead of loose in your bag. visit Lisa Favored Finds for more details at: https://wambuilisafav-82.myshopify.como͏o͏s͏d͏S͏n͏e͏r͏t͏p͏m͏6͏f͏n͏i͏i͏f͏r͏t͏i͏3͏c͏9͏f͏c͏a͏m͏a͏0͏f͏o͏2͏5͏ ͏5͏g͏i͏l͏0͏e͏0͏M͏0͏L͏8͏3͏t͏6͏0͏0͏r͏4͏1͏e͏3͏1͏g͏7͏1͏4͏
