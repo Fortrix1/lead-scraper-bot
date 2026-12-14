@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+'''
+maps_daemon.py — the job daemon (rebuilt 2026-11-29).
+
+GitHub Actions (or your PC) runs ONE pass per invocation:
+  1. pops ONE job from the Redis `jobs:find` queue and runs it
+       type "find"      -> local business scraping on Google Maps
+       type "discovery" -> web_discovery.process_job (company contacts)
+       type "fbscrape"  -> fb_scraper_job.process_job (Facebook people/pages)
+  2. if the queue was empty, runs ONE /fresh tick (new-store watcher)
+  3. clears the user's `inflight:{user_id}` marker when the job ends
+
+Everything stateful lives in Redis; nothing persists on the runner.
+
+Other modules import helpers from here:
+  web_discovery.py     -> md.redis, redis_get, send_telegram, send_telegram_document
+  fb_scraper_job.py    -> same, plus asyncio.run(fb_scraper.verify_session_report())
+  certstream_watcher.py-> make_session, store_first_cert, quick_store_check,
+                          is_provably_old, STORE_DOMAIN_RE, CRTSH_INFRA_LABELS,
+                          redis_get, redis_sadd, redis_sismember, send_telegram
+
+Env:
+  UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN   (required)
+  SCRAPER_BOT_TOKEN                                   (required)
+  CRTSH_RELAY_URL          optional crt.sh relay      (default https://crt.sh/json)
+  RUN_MODE                 once (default, GitHub) | loop (local PC)
+  GM_COOKIES_PATH          default ./gm_cookies.json  (Cookie-Editor export)
+'''
+
+import html as htmlmod
+import json
+import os
+import random
+import re
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote_plus, urlparse
+
+import requests
+
+# ------------------------------------------------------------------
+# Environment (.env) loading — LOCAL WINDOWS FIX
+# ------------------------------------------------------------------
+def _load_dotenv_files():
+    """Load .env from the project root (the folder holding THIS file) and, as
+    a fallback, its parent — never from the unpredictable current working
+    directory (double-clicking a .bat from Explorer used to start the daemon
+    in C:\\Windows\\System32, so the .env next to the script was never found).
+    Real environment variables always win (override=False), so GitHub Actions
+    secrets and Vercel env vars are never clobbered."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return False
+    root = Path(__file__).resolve().parent
+    load_dotenv(root / ".env", override=False)
+    load_dotenv(root.parent / ".env", override=False)
+    return True
+
+_DOTENV_AVAILABLE = _load_dotenv_files()
+
+BASE_DIR = Path(__file__).resolve().parent
+
+REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
+REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
+BOT_TOKEN = os.environ.get("SCRAPER_BOT_TOKEN", "")
+CRTSH_BASE = os.environ.get("CRTSH_RELAY_URL", "https://crt.sh/json").rstrip("/")
+RUN_MODE = os.environ.get("RUN_MODE", "once").lower()
+GM_COOKIES_PATH = os.environ.get("GM_COOKIES_PATH", str(BASE_DIR / "gm_cookies.json"))
+LOOP_SECONDS = int(os.environ.get("DAEMON_LOOP_SECONDS", "120"))
+MAX_JOB_SECONDS = int(os.environ.get("DAEMON_MAX_JOB_SECONDS", str(23 * 60)))
+# Whole-runner budget: after finishing a job, the daemon immediately starts
+# the NEXT queued job if enough budget remains (one Actions pass used to run
+# exactly ONE job - that was the "big delay before my job" the user 

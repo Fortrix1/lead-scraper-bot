@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""
+fb_scraper.py - local Facebook people/pages scraper with country, account-age
+and recent-activity (last post) filters.
+
+Usage:
+  python fb_scraper.py login                     # log in manually (browser window)
+  python fb_scraper.py login --cookies cookies.json
+      # import a Cookie-Editor export from your NORMAL browser instead of
+      # logging in manually. Best fix for the stuck two-step-verification /
+      # CAPTCHA spinner: complete the verification in your real browser, export
+      # the facebook.com cookies, feed them here.
+  python fb_scraper.py verify                    # NEW: detailed session check
+  python fb_scraper.py doctor                    # quick session health check
+  python fb_scraper.py scrape --query "coffee shops" --type pages --country GB \
+      --min-age-years 3 --active-within 30 --max 60 --out ./results
+  python fb_scraper.py scrape --query "boutique owners" --type people \
+      --posted-since 2026-10-01 --posted-until 2026-11-25 --max 40
+
+Activity filters (all keep profiles whose posts can't be dated, tagged):
+  --active-within N        most recent visible post within N days
+  --posted-since DATE      most recent post on/after YYYY-MM-DD (with --active-within,
+                           the stricter of the two wins)
+  --posted-until DATE      most recent post on/before YYYY-MM-DD
+
+FIXES vs the old version:
+  * THE BIG ONE — verify_session_report() used to open a HEADLESS Chromium with
+    a brand-new profile on every check. To Facebook that's a new device logging
+    in with your cookies, every single time. On a new FB account that gets the
+    session device-checkpointed and logged out almost immediately — which is
+    exactly what your terminal log shows ("Session works" once, then
+    "expired/invalid" forever after, 7 imports in a row).
+    Verification now runs a REAL (headed) browser with a full fingerprint
+    (viewport/locale/timezone/Accept-Language + webdriver flag removed), and
+    falls back to headless only when there is no display at all (CI without
+    xvfb). One verification ≠ one new suspicious device.
+  * Verification is now DIAGNOSTIC: on any non-OK result it writes
+    fb_debug/verify.png + verify.html + verify.txt (final URL, page title,
+    which cookies survived) next to this file, so "doesn't work" becomes
+    "here is the exact page Facebook served".
+  * login_from_cookies keeps the imported state file even when verification
+    fails, and tells you the two real causes (export not made on the loaded
+    News Feed, or a "Was this you?" alert waiting in your real browser)
+    instead of pushing you to re-import in a loop — re-importing repeatedly
+    was itself killing the session faster.
+"""
+import argparse, asyncio, csv, json, random, re, sys, time
+from urllib.parse import quote_plus
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
+from pathlib import Path
+from playwright.async_api import async_playwright
+from rich.console import Console
+
+console = Console()
+# Anchored to THIS file's folder, never the caller's working directory —
+# maps_daemon.py may be started from anywhere.
+STATE_FILE = Path(__file__).resolve().parent / "fb_state.json"
+DEBUG_DIR = Path(__file__).resolve().parent / "fb_debug"
+UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+STEALTH_ARGS = [
+    "--disable-blink-features=A
