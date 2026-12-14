@@ -54,6 +54,31 @@ from playwright.async_api import async_playwright
 from rich.console import Console
 
 console = Console()
+
+# ── Windows console safety (fixes UnicodeEncodeError 'charmap'/CP1252) ──
+# Diagnostics must never crash the scraper. On Windows, force stdout/stderr
+# to REPLACE characters the console cannot encode instead of raising, and
+# _print_line() below adds a second layer of protection.
+if sys.platform == "win32":
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(errors="replace")
+        except Exception:
+            pass
+
+
+def _print_line(text):
+    """Print one diagnostic line. Never raises UnicodeEncodeError: falls back
+    to the console encoding with replacement characters (keeps the info)."""
+    try:
+        console.print(text)
+    except UnicodeEncodeError:
+        plain = re.sub(r"\[/?[a-z]+\]", "", str(text))
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        try:
+            print(plain.encode(enc, errors="replace").decode(enc, errors="replace"))
+        except Exception:
+            print(plain.encode("ascii", errors="backslashreplace").decode("ascii"))
 # Anchored to THIS file's folder, never the caller's working directory -
 # maps_daemon.py may be started from anywhere.
 STATE_FILE = Path(__file__).resolve().parent / "fb_state.json"
@@ -949,6 +974,33 @@ async def scrape_posts(args, out):
             await browser.close()
             return
 
+        # ── Establish what the browser actually sees BEFORE extracting ──
+        snap = await _page_snapshot(page)
+        DIAG["final_url"] = snap["url"]
+        DIAG["page_title"] = snap["title"]
+        DIAG["body_sample"] = snap["body_sample"][:200]
+        DIAG["restriction"] = snap["restricted"] or ""
+        console.print(f"[dim]final url: {snap['url']}[/dim]")
+        console.print(f"[dim]page title: {snap['title']}[/dim]")
+        console.print(f"[dim]body sample: {snap['body_sample'][:120]}[/dim]")
+        console.print(f"[dim]containers: {snap['containers']}  anchors: {snap['anchors']}"
+                      + (f"  ⚠️ restriction: {snap['restricted']}" if snap["restricted"] else "") + "[/dim]")
+        if snap["restricted"]:
+            console.print(f"[red]Facebook served a restriction page ({snap['restricted']}) - extraction would be meaningless.[/red]")
+
+        # ── Do not extract from a half-loaded page: give the result feed up
+        #    to ~20s to render before the first scroll pass. ──
+        for _wait in range(10):
+            try:
+                _n = await page.eval_on_selector_all(
+                    "[role='main'] a[href]", "els => els.length")
+            except Exception:
+                _n = 0
+            if _n > 3:
+                break
+            console.print(f"  waiting for results to load... ({_n} anchors so far)")
+            await page.wait_for_timeout(2000)
+
         # ── Stage 1: collect candidate CARDS (post link + card text + card
         #    hrefs) by scrolling, until inspect_max candidates or the feed
         #    stops growing. Cards detected is a DIAGNOSTIC, not a limit. ──
@@ -989,20 +1041,87 @@ async def scrape_posts(args, out):
                 _diag_bump("result_cards_detected", added)
             except Exception:
                 pass
-            console.print(f"  found {len(cards)} post candidates (scroll {scrolls + 1})")
+            # Live counts of what the page actually contains right now.
+            try:
+                DIAG["result_containers"] = await page.eval_on_selector_all(
+                    "[role='main'] [role='article']", "els => els.length")
+                DIAG["anchors_total"] = await page.eval_on_selector_all(
+                    "[role='main'] a[href]", "els => els.length")
+            except Exception:
+                pass
+            console.print(f"  found {len(cards)} post candidates (scroll {scrolls + 1})"
+                          f"  [containers: {DIAG.get('result_containers', 0)},"
+                          f" anchors: {DIAG.get('anchors_total', 0)}]")
+            # Keep a small sample of raw hrefs so a pattern mismatch is provable
+            # from the diagnostics instead of guessable.
+            try:
+                _h = await page.eval_on_selector_all(
+                    "[role='main'] a[href]", "els => els.slice(0, 25).map(e => e.href)")
+                DIAG["sample_hrefs"] = [x for x in (_h or []) if x][:15]
+            except Exception:
+                pass
             before = len(cards)
             await page.mouse.wheel(0, 3200)
             await human_pause(2, 3.5)
             scrolls += 1
             stagnant = stagnant + 1 if len(cards) == before else 0
-        await browser.close()
-
         if not cards:
-            console.print("[yellow]0 post candidates found. Facebook decides how many results a search returns - try a broader keyword.[/yellow]")
+            # Save what Facebook ACTUALLY served, then classify the failure.
+            try:
+                await page.screenshot(path=str(out / "debug_posts.png"), full_page=True)
+                (out / "debug_posts.html").write_text(
+                    await page.content(), encoding="utf-8")
+            except Exception:
+                pass
+            snap = await _page_snapshot(page)
+            DIAG["final_url"] = snap["url"]
+            DIAG["page_title"] = snap["title"]
+            DIAG["body_sample"] = snap["body_sample"][:200]
+            DIAG["result_containers"] = snap["containers"]
+            DIAG["anchors_total"] = snap["anchors"]
+            DIAG["restriction"] = snap["restricted"] or DIAG.get("restriction", "")
+            console.print("[yellow]0 post candidates found. Classifying why:[/yellow]")
+            console.print(f"  final url: {snap['url']}")
+            console.print(f"  page title: {snap['title']}")
+            console.print(f"  body sample: {snap['body_sample'][:160]}")
+            console.print(f"  visible result containers: {snap['containers']}"
+                          f"  anchors: {snap['anchors']}")
+            if snap["restricted"]:
+                # Case 4 - Facebook restricted access (login wall / checkpoint / limit)
+                console.print(f"[red]  -> CASE 4: Facebook restricted access"
+                              f" ({snap['restricted']}). The search never ran.[/red]")
+                DIAG["incomplete_reason"] = f"restricted:{snap['restricted']}"
+            elif snap["containers"] == 0 and snap["anchors"] == 0:
+                # Case 2 - the results region never loaded at all
+                console.print("[red]  -> CASE 2: Facebook did NOT load results"
+                              " (empty main region). Page saved to debug_posts.png/html.[/red]")
+                DIAG["incomplete_reason"] = "results_not_loaded"
+            elif snap["anchors"] > 0 and snap["containers"] == 0:
+                # Case 3 - links exist but extraction can't see result containers
+                console.print("[yellow]  -> CASE 3: extraction failure - anchors exist"
+                              " but no [role='article'] containers; sample hrefs are in"
+                              " _diag.sample_hrefs.[/yellow]")
+                DIAG["incomplete_reason"] = "extraction_no_containers"
+            elif snap["containers"] > 0:
+                # Results loaded, links exist, but none matched post URL patterns
+                console.print("[yellow]  -> between CASE 1 and 3: results loaded"
+                              f" ({snap['containers']} containers) but no href matched"
+                              " post URL patterns - sample hrefs in _diag.sample_hrefs.[/yellow]")
+                DIAG["incomplete_reason"] = "extraction_no_post_link_match"
+            else:
+                # Case 1 - genuinely zero results for this keyword
+                console.print("[yellow]  -> CASE 1: Facebook returned NO results for this"
+                              " keyword. Try a broader query.[/yellow]")
+                DIAG["incomplete_reason"] = "facebook_exposed_no_results"
             DIAG["search_incomplete"] = True
-            DIAG["incomplete_reason"] = "facebook_exposed_no_results"
+            DIAG["post_links_matched"] = 0
             _print_diag()
+            console.print(f"[yellow]Saved: {out / 'debug_posts.png'} and {out / 'debug_posts.html'}[/yellow]")
+            await browser.close()
             return
+
+        DIAG["post_links_matched"] = len(cards)
+        await browser.close()
 
         # ── Stage 2: inspect each candidate's CONTENT. Card-level keyword
         #    pre-match (incl. href destinations) first; the post is opened for
@@ -1087,13 +1206,63 @@ async def scrape_posts(args, out):
         console.print(f"Saved:\n  {json_path}\n  {csv_path}")
 
 
+RESTRICT_PATTERNS = [
+    ("checkpoint", r"checkpoint|two-step verification|confirm your identity|identity check"),
+    ("login_wall", r"log in to continue|you must log in|login or sign up"),
+    ("restricted", r"restricted|unusual activity|temporarily blocked|action blocked|you can't use this feature"),
+    ("rate_limited", r"too many requests|try again later|please wait a few minutes"),
+]
+
+
+async def _page_snapshot(page):
+    """Establish what the browser ACTUALLY sees on the search page:
+    final URL, title, body sample, container/anchor counts, restriction
+    indicators. Nothing here guesses - it reads the live DOM."""
+    snap = {"url": page.url, "title": "", "body_sample": "", "body_len": 0,
+            "containers": 0, "anchors": 0, "restricted": None}
+    try:
+        snap["title"] = await page.title()
+    except Exception:
+        pass
+    try:
+        body = await page.inner_text("body")
+        snap["body_len"] = len(body or "")
+        snap["body_sample"] = re.sub(r"\s+", " ", body or "")[:400]
+    except Exception:
+        pass
+    try:
+        snap["containers"] = await page.eval_on_selector_all(
+            "[role='main'] [role='article']", "els => els.length")
+    except Exception:
+        pass
+    try:
+        snap["anchors"] = await page.eval_on_selector_all(
+            "[role='main'] a[href]", "els => els.length")
+    except Exception:
+        pass
+    low = ((snap["body_sample"] or "") + " " + (snap["url"] or "")).lower()
+    for name, pat in RESTRICT_PATTERNS:
+        if re.search(pat, low):
+            snap["restricted"] = name
+            break
+    return snap
+
+
 def _print_diag():
-    """Print the diagnostics block (requirement #10) to the console."""
+    """Print the diagnostics block to the console. Unicode-safe on Windows
+    (uses _print_line - never crashes with UnicodeEncodeError)."""
     d = DIAG
     lines = [
         "──── search diagnostics ────",
         f"mode: {d['mode']}   keyword: {d['keyword']!r}",
         f"search url: {d['search_url']}",
+        f"final page url: {d.get('final_url', '')}",
+        f"page title: {d.get('page_title', '')}",
+        f"page body sample: {d.get('body_sample', '')[:150]}",
+        f"visible result containers: {d.get('result_containers', 0)}",
+        f"anchors in main region: {d.get('anchors_total', 0)}",
+        f"candidate post links matched: {d.get('post_links_matched', 0)}",
+        f"restriction indicator: {d.get('restriction', '(none)')}",
         f"result cards detected: {d['result_cards_detected']}",
         f"candidates inspected: {d['candidates_inspected']} (limit {d['inspection_limit']})",
         f"anchors extracted: {d['anchors_extracted']}",
@@ -1108,7 +1277,8 @@ def _print_diag():
         f"search incomplete: {d['search_incomplete']} ({d['incomplete_reason']})",
         "────────────────────────────",
     ]
-    console.print("[dim]" + "\n".join(lines) + "[/dim]")
+    for ln in lines:
+        _print_line("[dim]" + ln + "[/dim]")
 
 
 async def scrape(args):

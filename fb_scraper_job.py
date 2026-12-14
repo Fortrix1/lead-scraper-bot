@@ -248,6 +248,22 @@ def process_job(data):
     print(f"  [fb] scraper exited, rc={proc.returncode}, timed_out={timed_out}")
     if timed_out:
         md.send_telegram(chat_id, "⏱️ Facebook job hit its time limit - sending whatever finished.")
+    elif proc.returncode not in (0, None):
+        # ── FIX: a non-zero scraper exit is a FAILED job, never "finished". ──
+        # Tell the user clearly, then raise so maps_daemon reports the job as
+        # crashed (its catch block prints "job crashed" and notifies Telegram)
+        # instead of printing "job ... finished".
+        tail = "\n".join((scraper_out or "").splitlines()[-12:])
+        md.send_telegram(chat_id,
+            f"❌ Facebook search FAILED — the scraper exited with code "
+            f"{proc.returncode}, so the job did NOT complete and any partial "
+            f"output was discarded.\n\n"
+            f"Last scraper output:\n{tail[-1400:]}\n\n"
+            f"Next steps: run `python fb_scraper.py verify` on the daemon PC to "
+            f"see exactly what Facebook served (screenshots/HTML land in "
+            f"fb_results/ and fb_debug/).")
+        raise RuntimeError(
+            f"fb_scraper exited with rc={proc.returncode} - job failed")
 
     new_files = sorted(set(glob.glob(str(out / "results_*.json"))) - before,
                        key=os.path.getmtime)
