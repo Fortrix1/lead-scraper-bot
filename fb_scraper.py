@@ -54,11 +54,28 @@ WHAT CHANGED IN THIS VERSION (read this first):
      raise UnicodeEncodeError.
   8. All JavaScript embedded in Python strings is raw (r"") so no invalid
      escape-sequence warnings are emitted.
+
+  v15 (this fix):
+    * IDENTITY CONTRACT RESTORED - CARD_COLLECT_JS returns a stable
+      "identity" for every card (verified permalink when available, else a
+      deterministic fingerprint of author + timestamp + normalized text) and
+      the Python side never discards a card for a missing id.
+    * "SEE MORE" IS PER CARD - expansion is scoped to ONE card / the opened
+      post container and only counts when THAT scope's own text grows.
+    * KEYWORD MATCHING RUNS LAST - against expanded card text, card links,
+      decoded l.facebook.com/l.php destinations, and the full opened post
+      (text + external links). A collapsed preview without the keyword no
+      longer rejects a candidate.
+    * AUTHOR + TEXT EXTRACTION stay inside the post's own article container.
+    * ITERATIVE WORKFLOW - candidates are processed as discovered, the
+      search stops the moment the requested qualifying count is reached, and
+      only NEW UNIQUE candidates count as feed progress (a See More click
+      never resets the stagnation counter).
 """
-import argparse, asyncio, csv, json, random, re, sys, time
+import argparse, asyncio, csv, hashlib, json, random, re, sys, time
 import html as htmlmod
 from difflib import SequenceMatcher
-from urllib.parse import quote_plus, urlparse
+from urllib.parse import quote_plus, urlparse, parse_qs, unquote
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 from pathlib import Path
@@ -165,6 +182,13 @@ DIAG = {
     "permalink_unknown": 0, "card_only_records": 0,
     "author_found": 0, "date_found": 0,
     "search_complete_partial": False,
+    "scrolls_performed": 0,
+    "unique_candidates": 0,
+    "posts_fully_extracted": 0,
+    "keyword_matches_text": 0,
+    "keyword_matches_url": 0,
+    "redirect_targets_resolved": 0,
+    "stop_reason": "",
 }
 
 
@@ -280,6 +304,46 @@ def bucket_links(hrefs):
             if kind + "_urls" in DIAG:
                 _diag_bump(kind + "_urls")
     return buckets
+
+
+def fb_redirect_target(href):
+    """Safely extract the real destination from a Facebook redirect link
+    (l.facebook.com/l.php?u=...). Returns the decoded destination URL, or
+    None when href is not a redirect. Never follows the link - pure parsing."""
+    try:
+        u = urlparse(href)
+    except Exception:
+        return None
+    host = u.netloc.lower()
+    if host.endswith("facebook.com") and "/l.php" in u.path:
+        target = parse_qs(u.query).get("u", [None])[0]
+        if target:
+            t = unquote(unquote(target)).strip()
+            if t.startswith("http"):
+                return t
+    return None
+
+
+def with_redirect_targets(hrefs):
+    """Original hrefs PLUS the decoded destinations of Facebook redirect
+    links, so keyword matching sees the real external URL (an
+    l.facebook.com/l.php?u=<danial.myshopify.com> link counts as a
+    myshopify.com match after safe URL parsing)."""
+    out = []
+    for h in hrefs or []:
+        if not h:
+            continue
+        if h not in out:
+            out.append(h)
+        t = fb_redirect_target(h)
+        if t and t not in out:
+            out.append(t)
+            _diag_bump("redirect_targets_resolved")
+    return out
+
+
+def _norm_text(s):
+    return re.sub(r"\s+", " ", (s or "").lower()).strip()
 
 
 # ------------------------------------------------------------------
@@ -734,6 +798,7 @@ CARD_COLLECT_JS = r"""() => {
     const main = document.querySelector("[role='main']") || document.body;
     const out = [];
     const seenCards = new Set();
+    const seenIdent = new Set();
     const postish = (h) => {
         if (!h) return false;
         return /permalink\.php\?[^#]*story_fbid=\d+/.test(h)
@@ -743,6 +808,44 @@ CARD_COLLECT_JS = r"""() => {
             || /\/photo(?:\.php)?\?[^#]*fbid=\d+/.test(h)
             || /facebook\.com\/pfbid[\w-]+/.test(h);
     };
+    const skip = new Set(["permalink.php","photo.php","watch","login.php",
+                          "home.php","profile.php","search","home","profile",
+                          "bookmarks","groups","events","marketplace"]);
+    const pick = (a) => {
+        if (!a) return null;
+        const h = a.getAttribute("href") || "";
+        if (!h || h.startsWith("#") || h.startsWith("javascript:")) return null;
+        let u;
+        try { u = new URL(h, location.href); } catch (e) { return null; }
+        if (!/(^|\.)facebook\.com$/.test(u.hostname) && !u.hostname.endsWith(".fb.com")) return null;
+        const path = u.pathname.replace(/\/+$/, "");
+        if (!/^\/[A-Za-z0-9.]/.test(path)) return null;
+        const slug = (path.split("/")[1] || "").toLowerCase();
+        if (!slug || skip.has(slug)) return null;
+        if (path.includes("/posts/") || path.includes("/videos/") ||
+            path.includes("/photos/") || path.includes("/permalink.php")) return null;
+        const name = (a.innerText || "").trim().split("\n")[0].trim().slice(0, 120);
+        return {url: u.origin + path, name: name || slug};
+    };
+    const authorOf = (card) => {
+        for (const sel of ["h2 a[href]", "h3 a[href]", "h4 a[href]", "strong a[href]"]) {
+            const r = pick(card.querySelector(sel));
+            if (r) return r;
+        }
+        for (const a of card.querySelectorAll("a[href]")) {
+            const r = pick(a);
+            if (r) return r;
+        }
+        return {url: null, name: null};
+    };
+    // Stable fingerprint helper: deterministic, never random, so the SAME
+    // card keeps the SAME identity across every collection cycle.
+    const hash = (s) => {
+        let h = 5381;
+        for (let i = 0; i < s.length; i++) h = ((h << 5) + h + s.charCodeAt(i)) | 0;
+        return (h >>> 0).toString(36);
+    };
+    const norm = (s) => (s || "").toLowerCase().replace(/\s+/g, " ").trim();
     const anchors = Array.from(main.querySelectorAll("a[href]"));
     for (const a of anchors) {
         let card = a.closest("[role='article']");
@@ -757,9 +860,33 @@ CARD_COLLECT_JS = r"""() => {
         seenCards.add(card);
         const hrefs = Array.from(card.querySelectorAll("a[href]"))
                            .map(x => x.href).slice(0, 100);
+        const pairs = Array.from(card.querySelectorAll("a[href]")).map(x => ({
+            href: x.href, text: (x.innerText || "").trim().slice(0, 200)})).slice(0, 100);
         const post = hrefs.find(postish) || (postish(a.href) ? a.href : null);
-        out.push({text: (card.innerText || "").slice(0, 8000),
-                  hrefs: hrefs, post: post});
+        const author = authorOf(card);
+        const tsel = card.querySelector("[data-utime]");
+        let ts = null;
+        if (tsel) {
+            const v = parseInt(tsel.getAttribute("data-utime"), 10);
+            if (v > 1000000000) ts = v;
+        }
+        const tsLabel = tsel ? (tsel.textContent || "").trim().slice(0, 80) : null;
+        const text = (card.innerText || "").slice(0, 8000);
+        // STABLE IDENTITY: a verified post permalink when available, otherwise
+        // a deterministic fingerprint of author URL + timestamp + normalized
+        // text. Never random, never changes between collection cycles.
+        let identity = post || null;
+        if (!identity) {
+            identity = "fp:" + hash([author.url || "", ts || "", norm(text)].join("|"));
+        }
+        if (seenIdent.has(identity)) continue;
+        seenIdent.add(identity);
+        const sid = hash(identity);
+        card.setAttribute("data-fbsid", sid);   // for per-card scoping later
+        out.push({sid: sid, identity: identity, text: text,
+                  hrefs: hrefs, pairs: pairs, post: post,
+                  author_name: author.name, author_url: author.url,
+                  ts: ts, ts_label: tsLabel});
     }
     return out;
 }"""
@@ -769,9 +896,11 @@ CARD_COLLECT_JS = r"""() => {
 # returns the post URL itself as the author link.
 AUTHOR_JS = r"""() => {
     const main = document.querySelector("[role='main']");
-    const art = main ? (main.querySelector("[role='article']") || main) : document;
+    const art = main ? main.querySelector("[role='article']") : null;
+    if (!art) return {url: null, name: null};
     const skip = new Set(["permalink.php","photo.php","watch","login.php",
-                          "home.php","profile.php","watch"]);
+                          "home.php","profile.php","search","home","profile",
+                          "bookmarks","groups","events","marketplace"]);
     const pick = (a) => {
         if (!a) return null;
         const h = a.getAttribute("href") || "";
@@ -792,32 +921,64 @@ AUTHOR_JS = r"""() => {
         const r = pick(art.querySelector(sel));
         if (r) return r;
     }
-    for (const a of art.querySelectorAll("a[href]")) {
-        const r = pick(a);
-        if (r) return r;
-    }
     return {url: null, name: null};
 }"""
 
 SEE_MORE_SEL = "text=/^see more$/i"
 
 
-async def _read_main_text_len(page, scope="[role='main']"):
+async def _expand_see_more_in_scope(scope, max_rounds=4):
+    """Click the REAL "See more" controls inside ONE element scope ONLY (a
+    single post card or the opened post container - never page chrome or the
+    whole page), VERIFY each expansion by measuring THAT scope's own text
+    growth, and repeat while it keeps growing. A click only counts as an
+    expansion when this scope's text actually grew - unrelated page text
+    growth is never counted as a successful post expansion."""
+    stats = {"found": 0, "clicked": 0, "failed": 0, "expanded": 0}
     try:
-        root = page.locator(scope).first
-        if await root.count() == 0:
-            return 0
-        txt = await root.inner_text()
-        return len(txt or "")
+        prev = len(await scope.inner_text() or "")
     except Exception:
-        return 0
+        prev = 0
+    for _ in range(max_rounds):
+        try:
+            controls = scope.locator(SEE_MORE_SEL)
+            n = await controls.count()
+        except Exception:
+            break
+        if n == 0:
+            break
+        stats["found"] += n
+        clicked = False
+        for i in range(min(n, 5)):
+            try:
+                c = controls.nth(i)
+                if not await c.is_visible(timeout=600):
+                    continue
+                await c.click(timeout=1500)
+                stats["clicked"] += 1
+                clicked = True
+                await asyncio.sleep(400)
+            except Exception:
+                stats["failed"] += 1
+        if not clicked:
+            break
+        await asyncio.sleep(800)
+        try:
+            new = len(await scope.inner_text() or "")
+        except Exception:
+            break
+        if new > prev:
+            stats["expanded"] += 1
+            prev = new
+        else:
+            break
+    try:
+        stats["still_truncated"] = await scope.locator(SEE_MORE_SEL).count() > 0
+    except Exception:
+        stats["still_truncated"] = False
+    return stats
 
 
-# ------------------------------------------------------------------
-# POSTS REPORTING — full JSON / TXT / HTML. The complete data (full text,
-# every link, author, permalink, dates, match reason, warnings) is kept
-# in ALL three formats; nothing is silently discarded.
-# ------------------------------------------------------------------
 REPORT_LINK_CAP = 200
 
 END_OF_RESULTS_PAT = re.compile(
@@ -926,49 +1087,6 @@ def write_post_reports(uniq, diag, out, stamp):
     return json_path, txt_path, html_path
 
 
-async def _expand_see_more(page, scope="[role='main']", max_rounds=5):
-    """Click the REAL "See more" controls inside `scope` ONLY (never page
-    chrome), VERIFY each expansion by measuring text growth, and repeat while
-    the text keeps growing. Returns a per-call stats dict; a click only
-    counts as expanded when the before/after text length actually grew."""
-    stats = {"found": 0, "clicked": 0, "failed": 0, "expanded": 0}
-    prev_len = await _read_main_text_len(page, scope)
-    for _ in range(max_rounds):
-        try:
-            controls = page.locator(f"{scope} >> {SEE_MORE_SEL}")
-            n = await controls.count()
-        except Exception:
-            break
-        if n == 0:
-            break
-        stats["found"] += n
-        clicked = False
-        for i in range(min(n, 10)):
-            try:
-                c = controls.nth(i)
-                if not await c.is_visible(timeout=600):
-                    continue
-                await c.click(timeout=1500)
-                stats["clicked"] += 1
-                clicked = True
-                await page.wait_for_timeout(400)
-            except Exception:
-                stats["failed"] += 1
-        if not clicked:
-            break
-        await page.wait_for_timeout(800)
-        new_len = await _read_main_text_len(page, scope)
-        if new_len > prev_len:
-            stats["expanded"] += 1
-            prev_len = new_len
-    try:
-        remaining = await page.locator(f"{scope} >> {SEE_MORE_SEL}").count()
-        stats["still_truncated"] = remaining > 0
-    except Exception:
-        stats["still_truncated"] = False
-    return stats
-
-
 def _bump_see_more(stats):
     for k in ("found", "clicked", "failed", "expanded"):
         _diag_bump("see_more_" + k, stats.get(k, 0))
@@ -985,10 +1103,12 @@ def _date_filter_status(ts, s_date, u_date):
 
 
 async def extract_post(page, url):
-    """Open ONE verified post permalink -> full expanded text, visible
-    author name + separate profile URL, exact timestamp, external links with
-    real destinations + anchor text. "See more" is expanded INSIDE the post
-    with before/after verification BEFORE anything is read."""
+    """Open ONE verified post permalink -> full expanded text, visible author
+    name + separate profile URL, exact timestamp, external links with real
+    destinations + anchor text. Reading is scoped to the POST's own container
+    (the opened article), never the whole main region (which mixes in nav,
+    comments and suggested posts). "See more" is expanded INSIDE that
+    container with before/after verification BEFORE anything is read."""
     rec = {"url": url, "type": "post", "post": True, "name": None,
            "author": None, "author_url": None, "text": None,
            "text_truncated": False, "timestamp": None, "date": None,
@@ -1001,8 +1121,21 @@ async def extract_post(page, url):
         await dismiss_overlays(page)
         await human_pause(1.8, 3.2)
 
-        # 1) Expand truncated content INSIDE this post before reading.
-        st = await _expand_see_more(page, scope="[role='main']")
+        # 0) Scope to the post's OWN content container (first article in main).
+        scope = page.locator("[role='main'] [role='article']").first
+        try:
+            if await scope.count() == 0:
+                scope = page.locator("[role='main']").first
+                rec["warnings"].append(
+                    "post container not identified - text may include unrelated content")
+        except Exception:
+            scope = page.locator("[role='main']").first
+            rec["warnings"].append(
+                "post container not identified - text may include unrelated content")
+
+        # 1) Expand truncated content INSIDE this post before reading; only a
+        #    real text growth of THIS container counts as an expansion.
+        st = await _expand_see_more_in_scope(scope, max_rounds=5)
         rec["see_more"] = st
         _bump_see_more(st)
         if st.get("expanded"):
@@ -1010,8 +1143,8 @@ async def extract_post(page, url):
         if st.get("still_truncated"):
             rec["warnings"].append("a 'See more' control remains - post may still be truncated")
 
-        # 2) Author: visible name + profile URL, kept separate from the
-        #    post permalink and never the post URL itself.
+        # 2) Author: visible name + profile URL from the SAME post container,
+        #    kept separate from the post permalink; unknown when unverifiable.
         try:
             author = await page.evaluate(AUTHOR_JS)
             if author:
@@ -1033,19 +1166,22 @@ async def extract_post(page, url):
         if rec["author"] and rec["author_url"]:
             _diag_bump("author_found")
 
-        # 3) Read href + anchor-text pairs from the main column.
-        pairs = await page.eval_on_selector_all(
-            "[role='main'] a[href]",
-            "els => els.map(e => ({href: e.href, text: (e.innerText || '').trim().slice(0, 200)}))")
+        # 3) Links + anchor text from THIS container only.
+        try:
+            pairs = await scope.evaluate(
+                "s => Array.from(s.querySelectorAll('a[href]'))"
+                ".map(e => ({href: e.href, text: (e.innerText || '').trim().slice(0, 200)}))")
+        except Exception:
+            pairs = []
         hrefs = [p.get("href") for p in (pairs or []) if p.get("href")]
         buckets = bucket_links(hrefs)
 
-        # 4) Exact timestamp from data-utime + its human label.
+        # 4) Exact timestamp from data-utime + its human label (post-scoped).
         ts = None
         try:
-            times = await page.eval_on_selector_all(
-                "[data-utime]",
-                "els => els.map(e => e.getAttribute('data-utime'))")
+            times = await scope.evaluate(
+                "s => Array.from(s.querySelectorAll('[data-utime']))"
+                ".map(e => e.getAttribute('data-utime'))")
             for t in times or []:
                 try:
                     v = int(t)
@@ -1069,9 +1205,9 @@ async def extract_post(page, url):
             rec["date"] = datetime.fromtimestamp(ts, tz=LAGOS).strftime("%Y-%m-%d %H:%M")
             _diag_bump("date_found")
             try:
-                labels = await page.eval_on_selector_all(
-                    "[data-utime]",
-                    "els => els.map(e => (e.textContent || '').trim())")
+                labels = await scope.evaluate(
+                    "s => Array.from(s.querySelectorAll('[data-utime']))"
+                    ".map(e => (e.textContent || '').trim())")
                 for lab in labels or []:
                     if lab:
                         rec["date_label"] = lab[:80]
@@ -1081,11 +1217,12 @@ async def extract_post(page, url):
         else:
             rec["warnings"].append("publication date unknown - no data-utime found")
 
-        # 5) FULL text (large cap, flagged when hit - never a silent preview).
+        # 5) FULL text of THIS container (large cap, flagged when hit).
         try:
-            body = await page.inner_text("[role='main']")
+            body = await scope.inner_text()
         except Exception:
             body = await page.inner_text("body")
+            rec["warnings"].append("post container unreadable - fell back to page text")
         body = re.sub(r"[ \t]+", " ", body or "").strip()
         if len(body) > TEXT_CAP:
             rec["text"] = body[:TEXT_CAP]
@@ -1095,7 +1232,7 @@ async def extract_post(page, url):
             rec["text"] = body
         rec["all_hrefs"] = hrefs[:150]
 
-        # 6) External links with anchor text + real destinations.
+        # 6) External links with anchor text + real destinations (post-scoped).
         ext = []
         ext_seen = set()
         pair_by_href = {p.get("href"): p.get("text", "") for p in (pairs or [])}
@@ -1114,7 +1251,6 @@ async def extract_post(page, url):
         rec["error"] = str(e)[:120]
         rec["warnings"].append("extraction error: " + str(e)[:100])
     return rec
-
 
 def _card_record(card, ev):
     """A card WITHOUT a post permalink is still a real search result: keep
@@ -1138,14 +1274,18 @@ def _card_record(card, ev):
 
 
 async def scrape_posts(args, out):
-    """Keyword POST search. Two separate limits:
-       --inspect-max  candidates to open and read (default 200)
-       --max          qualifying results to return (default 20)
-    Feed growth is CHECKED every scroll cycle (new cards / duplicates /
-    end-of-results / stagnation), not blind 25-45 scrolls.
-    Exit code: 0 complete (incl. genuine no-results / fewer-than-asked after a
-    full search) / 2 incomplete (inspection limit hit or extraction failure,
-    partial results still saved and clearly labeled)."""
+    """Keyword POST search - ITERATIVE workflow.
+       Candidates are processed as they are discovered:
+       identify -> per-card See More expansion -> card links + decoded
+       Facebook-redirect destinations -> open the verified permalink when
+       necessary -> full post extraction -> keyword match against the
+       COMPLETE evidence -> date filter -> save -> check the requested count.
+       The search stops the moment `max_posts` qualifying results exist -
+       it never keeps scrolling to 200 candidates after the count is met.
+       --inspect-max stays a SAFETY limit on opened candidates, never the goal.
+       Only NEWLY DISCOVERED UNIQUE candidates count as feed progress: a
+       See More click must never reset the feed stagnation counter.
+       Exit code: 0 complete / 2 incomplete (partial results still saved)."""
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     DIAG["mode"] = "posts"
@@ -1226,50 +1366,160 @@ async def scrape_posts(args, out):
                 console.print(f"  waiting for results to load... ({_n} anchors so far)")
                 await page.wait_for_timeout(2000)
 
-            # ── Stage 1: collect candidate cards with GROWTH CHECKS. ──
+            # ── ITERATIVE loop: collect -> process new unique cards -> scroll ──
             cards, order = {}, []
-            scrolls, stagnant = 0, 0
+            qualifying = []
+            inspected = 0
+            scrolls = 0
+            stagnant = 0
             feed_exhausted = False
-            while len(order) < inspect_max and scrolls < 80 and stagnant < 4 \
-                    and not feed_exhausted:
+            processed = set()
+            tab = await ctx.new_page()
+
+            while (len(qualifying) < max_posts and inspected < inspect_max
+                   and scrolls < 80 and stagnant < 4 and not feed_exhausted):
                 try:
-                    found = await page.evaluate(CARD_COLLECT_JS)
+                    found = await page.evaluate(CARD_COLLECT_JS) or []
                 except Exception:
                     found = []
+
                 added = 0
-                for c in found or []:
+                for c in found:
                     ident = c.get("identity")
                     if not ident:
-                        continue
+                        # Contract safety net: never discard a real card for a
+                        # missing id - build the same deterministic fingerprint.
+                        fp = hashlib.sha1(repr((c.get("author_url") or "",
+                                                c.get("ts") or 0,
+                                                _norm_text(c.get("text", "")))).encode()).hexdigest()[:16]
+                        ident = "fp:" + fp
+                        c["identity"] = ident
                     if ident in cards:
                         old = cards[ident]
                         if len(c.get("text", "")) > len(old.get("text", "")):
                             old["text"] = c["text"]
                             old["hrefs"] = c["hrefs"]
                             old["pairs"] = c.get("pairs", old.get("pairs", []))
+                            old["ts"] = c.get("ts") or old.get("ts")
+                            old["ts_label"] = c.get("ts_label") or old.get("ts_label")
+                            old["author_name"] = c.get("author_name") or old.get("author_name")
+                            old["author_url"] = c.get("author_url") or old.get("author_url")
+                            old["sid"] = c.get("sid") or old.get("sid")
                     else:
                         cards[ident] = c
                         order.append(ident)
                         added += 1
-                        _diag_bump("anchors_extracted", len(c.get("hrefs") or []))
                 _diag_bump("result_cards_detected", added)
+                # Only NEWLY DISCOVERED UNIQUE candidates count as feed progress.
+                # A See More click must NEVER reset the stagnation counter.
+                stagnant = 0 if added else stagnant + 1
 
-                # Expand every visible "See more" INSIDE the results column,
-                # then re-collect so expanded text is what we match against.
-                st = await _expand_see_more(page, scope="[role='main']", max_rounds=2)
-                _bump_see_more(st)
-                if st.get("expanded"):
-                    try:
-                        for c in (await page.evaluate(CARD_COLLECT_JS) or []):
-                            ident = c.get("identity")
-                            if ident and ident in cards and \
-                                    len(c.get("text", "")) > len(cards[ident]["text"]):
-                                cards[ident]["text"] = c["text"]
-                                cards[ident]["hrefs"] = c["hrefs"]
-                                cards[ident]["pairs"] = c.get("pairs", cards[ident].get("pairs", []))
-                    except Exception:
-                        pass
+                # ---- process every newly discovered unique card, in order ----
+                for ident in order:
+                    if len(qualifying) >= max_posts or inspected >= inspect_max:
+                        break
+                    if ident in processed:
+                        continue
+                    processed.add(ident)
+                    card = cards[ident]
 
+                    # 1) Expand THIS card's own See More controls only, and
+                    #    count an expansion only when THIS card's text grows.
+                    sid = card.get("sid")
+                    if sid:
+                        try:
+                            scope = page.locator(f"[data-fbsid='{sid}']").first
+                            if await scope.count() > 0:
+                                st = await _expand_see_more_in_scope(scope, max_rounds=3)
+                                _bump_see_more(st)
+                                if st.get("expanded"):
+                                    try:
+                                        for uc in (await page.evaluate(CARD_COLLECT_JS) or []):
+                                            if uc.get("identity") == ident and \
+                                                    len(uc.get("text", "")) > len(card.get("text", "")):
+                                                card["text"] = uc["text"]
+                                                card["hrefs"] = uc["hrefs"]
+                                                card["pairs"] = uc.get("pairs", card.get("pairs", []))
+                                    except Exception:
+                                        pass
+                        except Exception:
+                            pass
+
+                    # 2) Card-level evidence: expanded visible text + card
+                    #    links + decoded Facebook-redirect destinations.
+                    hrefs = with_redirect_targets(card.get("hrefs", []))
+                    ev = match_evidence(card.get("text", ""), hrefs, args.query)
+
+                    # 3) Open the verified post permalink when necessary
+                    #    (a collapsed preview without the keyword is NOT proof
+                    #    the post doesn't contain it).
+                    if card.get("post"):
+                        rec = await extract_post(tab, card["post"])
+                        inspected += 1
+                        _diag_bump("candidates_inspected")
+                        _diag_bump("posts_fully_extracted")
+                        console.print(f"  [{inspected}/{inspect_max}] {card['post'][:80]}"
+                                      + (" (card matched)" if ev else " (card no match - opening to verify)"))
+                        full_hrefs = with_redirect_targets(
+                            (rec.get("all_hrefs") or []) +
+                            [l.get("url") for l in (rec.get("external_links") or [])])
+                        full_ev = match_evidence(rec.get("text"), full_hrefs, args.query)
+                        if full_ev is None:
+                            _diag_bump("rejected_no_keyword_match")
+                            await human_pause(1.0, 2.0)
+                            continue
+                        dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
+                        rec["date_filter_status"] = dfs
+                        if dfs == "outside_range":
+                            _diag_bump("rejected_date")
+                            await human_pause(1.0, 2.0)
+                            continue
+                        rec["match_type"] = full_ev["type"]
+                        rec["match_evidence"] = full_ev["evidence"]
+                        _diag_bump("keyword_matches")
+                        if full_ev["type"] in ("text", "fuzzy_text"):
+                            _diag_bump("keyword_matches_text")
+                        else:
+                            _diag_bump("keyword_matches_url")
+                        qualifying.append(rec)
+                        await human_pause(1.5, 3.0)
+                        continue
+
+                    # 4) Card without a verified permalink: keep card-level
+                    #    data only, matched against the complete card evidence.
+                    if ev is None:
+                        _diag_bump("rejected_no_keyword_match")
+                        continue
+                    rec = _card_record(card, ev)
+                    dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
+                    rec["date_filter_status"] = dfs
+                    if dfs == "outside_range":
+                        _diag_bump("rejected_date")
+                        continue
+                    _diag_bump("keyword_matches")
+                    if ev["type"] in ("text", "fuzzy_text"):
+                        _diag_bump("keyword_matches_text")
+                    else:
+                        _diag_bump("keyword_matches_url")
+                    _diag_bump("card_only_records")
+                    _diag_bump("permalink_unknown")
+                    if rec.get("author"):
+                        _diag_bump("author_found")
+                    if rec.get("timestamp"):
+                        _diag_bump("date_found")
+                    qualifying.append(rec)
+
+                if len(qualifying) >= max_posts or inspected >= inspect_max:
+                    break
+
+                try:
+                    body_now = await page.inner_text("body")
+                except Exception:
+                    body_now = ""
+                if END_OF_RESULTS_PAT.search(body_now or ""):
+                    feed_exhausted = True
+                    DIAG["end_of_results_detected"] = True
+                    console.print("  [dim]end-of-results marker detected - feed exhausted[/dim]")
                 try:
                     DIAG["result_containers"] = await page.eval_on_selector_all(
                         "[role='main'] [role='article']", "els => els.length")
@@ -1280,27 +1530,21 @@ async def scrape_posts(args, out):
                     DIAG["sample_hrefs"] = [x for x in (_h or []) if x][:15]
                 except Exception:
                     pass
-                console.print(f"  found {len(order)} post candidates (scroll {scrolls + 1})"
+                console.print(f"  scroll {scrolls + 1}: {len(cards)} unique candidates,"
+                              f" {len(qualifying)}/{max_posts} qualifying,"
+                              f" {inspected} inspected"
                               f"  [containers: {DIAG.get('result_containers', 0)},"
                               f" anchors: {DIAG.get('anchors_total', 0)}]")
-                try:
-                    body_now = await page.inner_text("body")
-                except Exception:
-                    body_now = ""
-                if END_OF_RESULTS_PAT.search(body_now or ""):
-                    feed_exhausted = True
-                    DIAG["end_of_results_detected"] = True
-                    console.print("  [dim]end-of-results marker detected - feed exhausted[/dim]")
-                before = len(order)
                 await page.mouse.wheel(0, 3200)
                 await human_pause(2, 3.5)
                 scrolls += 1
-                stagnant = stagnant + 1 if (len(order) == before and not st.get("expanded")) else 0
+                _diag_bump("scrolls_performed")
 
             DIAG["feed_exhausted"] = feed_exhausted
-            DIAG["post_links_matched"] = len(order)
+            DIAG["unique_candidates"] = len(cards)
+            DIAG["post_links_matched"] = sum(1 for c in cards.values() if c.get("post"))
 
-            if not order:
+            if not cards:
                 try:
                     await page.screenshot(path=str(out / "debug_posts.png"), full_page=True)
                     (out / "debug_posts.html").write_text(
@@ -1336,61 +1580,14 @@ async def scrape_posts(args, out):
                     console.print("[yellow]  -> Facebook returned NO results for this keyword.[/yellow]")
                     DIAG["incomplete_reason"] = "facebook_exposed_no_results"
                 DIAG["search_incomplete"] = DIAG["incomplete_reason"] != "facebook_exposed_no_results"
+                if DIAG["search_incomplete"]:
+                    DIAG["stop_reason"] = DIAG["incomplete_reason"]
                 _print_diag()
                 console.print(f"[yellow]Saved: {out / 'debug_posts.png'} and {out / 'debug_posts.html'}[/yellow]")
                 await browser.close()
                 browser = None
                 return 2 if DIAG["search_incomplete"] else 0
 
-            # ── Stage 2: inspect CONTENT in the SAME browser session. ──
-            console.print(f"[green]Inspecting up to {inspect_max} candidates for '{args.query}'...[/green]")
-            qualifying, inspected = [], 0
-            tab = await ctx.new_page()
-            for ident in order:
-                if inspected >= inspect_max or len(qualifying) >= max_posts:
-                    break
-                card = cards[ident]
-                ev = match_evidence(card.get("text", ""), card.get("hrefs", []), args.query)
-                if ev is None:
-                    _diag_bump("rejected_no_keyword_match")
-                    continue
-                if not card.get("post"):
-                    rec = _card_record(card, ev)
-                    dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
-                    if dfs == "outside_range":
-                        _diag_bump("rejected_date")
-                        continue
-                    rec["date_filter_status"] = dfs
-                    _diag_bump("permalink_unknown")
-                    _diag_bump("card_only_records")
-                    _diag_bump("keyword_matches")
-                    if rec.get("author"):
-                        _diag_bump("author_found")
-                    if rec.get("timestamp"):
-                        _diag_bump("date_found")
-                    qualifying.append(rec)
-                    continue
-                rec = await extract_post(tab, card["post"])
-                inspected += 1
-                _diag_bump("candidates_inspected")
-                console.print(f"  [{inspected}/{min(len(order), inspect_max)}] {card['post'][:80]}")
-                full_hrefs = (rec.get("all_hrefs") or []) + \
-                             [l.get("url") for l in (rec.get("external_links") or [])]
-                full_ev = match_evidence(rec.get("text"), full_hrefs, args.query) or ev
-                if full_ev is None:
-                    _diag_bump("rejected_no_keyword_match")
-                    continue
-                dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
-                if dfs == "outside_range":
-                    _diag_bump("rejected_date")
-                    rec["date_filter_status"] = dfs
-                    continue
-                rec["date_filter_status"] = dfs
-                rec["match_type"] = full_ev["type"]
-                rec["match_evidence"] = full_ev["evidence"]
-                _diag_bump("keyword_matches")
-                qualifying.append(rec)
-                await human_pause(1.5, 3.0)
             await browser.close()
             browser = None
     except Exception as e:
@@ -1402,10 +1599,11 @@ async def scrape_posts(args, out):
         console.print(f"[red]Posts search crashed: {str(e)[:200]}[/red]")
         DIAG["search_incomplete"] = True
         DIAG["incomplete_reason"] = "internal_exception"
+        DIAG["stop_reason"] = "internal_exception"
         _print_diag()
         return 1
 
-    # ── Stage 3: dedupe, sort, honest status, FULL reports. ──
+    # ── Final: dedupe, sort, honest status, FULL reports. ──
     seen_post_keys = set()
     uniq = []
     for r in qualifying:
@@ -1423,35 +1621,46 @@ async def scrape_posts(args, out):
         DIAG["search_incomplete"] = False
         DIAG["incomplete_reason"] = ""
         DIAG["search_complete_partial"] = False
+        DIAG["stop_reason"] = "requested_count_reached"
     elif DIAG["inspection_limit_reached"]:
         DIAG["search_incomplete"] = True
         DIAG["incomplete_reason"] = "inspection_limit_reached"
+        DIAG["stop_reason"] = "inspection_limit_reached"
     elif feed_exhausted:
-        # The feed genuinely ran out - a COMPLETE search that simply found
-        # fewer matches than requested. Not an error, reported separately.
         DIAG["search_incomplete"] = False
         DIAG["incomplete_reason"] = ""
         DIAG["search_complete_partial"] = True
+        DIAG["stop_reason"] = "feed_exhausted"
+    elif stagnant >= 4:
+        # Reliable no-growth limit: no new unique candidates appeared.
+        DIAG["search_incomplete"] = False
+        DIAG["incomplete_reason"] = ""
+        DIAG["search_complete_partial"] = True
+        DIAG["stop_reason"] = "no_growth_limit"
     else:
         DIAG["search_incomplete"] = True
         DIAG["incomplete_reason"] = "facebook_exposed_limited_candidates"
+        DIAG["stop_reason"] = "limited_candidates"
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     json_path, txt_path, html_path = write_post_reports(uniq, DIAG, out, stamp)
 
+    if DIAG.get("stop_reason") == "requested_count_reached":
+        console.print(f"[green]Stopped: reached the requested {max_posts} qualifying results"
+                      f" after {inspected} inspections and {scrolls} scrolls.[/green]")
     console.print(f"\n[green]Kept {len(uniq)} qualifying posts after inspecting"
-                  f" {inspected} candidates (limit {inspect_max}, wanted {max_posts}).[/green]")
+                  f" {inspected} candidates (safety limit {inspect_max}, wanted {max_posts}).[/green]")
     if DIAG["search_incomplete"]:
         console.print(f"[yellow]Search incomplete: {DIAG['incomplete_reason']} -"
                       f" returning the {len(uniq)} that qualified (partial, clearly labeled)."
                       " Increase --inspect-max or broaden the keyword/date range.[/yellow]")
     elif DIAG["search_complete_partial"]:
         console.print("[yellow]Complete search, but Facebook's feed was exhausted before"
-                      f" your requested count - {len(uniq)} delivered (partial by source, not by failure).[/yellow]")
+                      f" your requested count - {len(uniq)} delivered (partial by source, not by failure)."
+                      f" Stop reason: {DIAG.get('stop_reason', '')}.[/yellow]")
     _print_diag()
     console.print(f"Saved:\n  {json_path}\n  {txt_path}\n  {html_path}")
     return 2 if DIAG["search_incomplete"] else 0
-
 
 RESTRICT_PATTERNS = [
     ("checkpoint", r"checkpoint|two-step verification|confirm your identity|identity check"),
@@ -1505,31 +1714,36 @@ def _print_diag():
         f"page body sample: {d.get('body_sample', '')[:150]}",
         f"visible result containers: {d.get('result_containers', 0)}",
         f"anchors in main region: {d.get('anchors_total', 0)}",
-        f"candidate post cards matched: {d.get('post_links_matched', 0)}",
+        f"post cards discovered: {d.get('result_cards_detected', 0)}"
+        f"   unique candidates: {d.get('unique_candidates', 0)}",
         f"restriction indicator: {d.get('restriction', '(none)')}",
         f"feed exhausted (end-of-results detected): {d.get('feed_exhausted', False)}",
-        f"result cards detected: {d['result_cards_detected']}",
-        f"candidates inspected: {d['candidates_inspected']} (limit {d['inspection_limit']})",
+        f"scrolls performed: {d.get('scrolls_performed', 0)}",
+        f"candidates inspected (opened): {d['candidates_inspected']} (safety limit {d['inspection_limit']})",
+        f"posts fully extracted: {d.get('posts_fully_extracted', 0)}",
         f"anchors extracted: {d['anchors_extracted']}",
         f"urls -> post:{d['post_urls']} profile:{d['profile_urls']} page:{d['page_urls']} "
         f"group:{d['group_urls']} external:{d['external_urls']}",
+        f"redirect destinations resolved: {d.get('redirect_targets_resolved', 0)}",
         f"see more: found {d['see_more_found']} / clicked {d['see_more_clicked']} / "
         f"failed {d['see_more_failed']} / expanded {d['see_more_expanded']}",
         f"posts fully expanded: {d['posts_expanded']}   still truncated: {d['still_truncated']}",
         f"authors identified: {d.get('author_found', 0)}   dates extracted: {d.get('date_found', 0)}",
         f"cards without post permalink (kept, card-level): {d.get('permalink_unknown', 0)}",
-        f"keyword matches: {d['keyword_matches']}   no-match rejects: {d['rejected_no_keyword_match']}",
+        f"keyword matches: {d['keyword_matches']}"
+        f"   (in text: {d.get('keyword_matches_text', 0)}, in URLs/destinations: {d.get('keyword_matches_url', 0)})",
+        f"no-match rejects: {d['rejected_no_keyword_match']}",
         f"rejected by filter -> date:{d['rejected_date']} country:{d['rejected_country']} "
         f"age:{d['rejected_age']} activity:{d['rejected_activity']}",
         f"qualifying results returned: {d['qualifying_results']}",
         f"inspection limit reached: {d['inspection_limit_reached']}",
+        f"stop reason: {d.get('stop_reason', '')}",
         f"complete search, fewer than requested: {d.get('search_complete_partial', False)}",
         f"search incomplete: {d['search_incomplete']} ({d['incomplete_reason']})",
         "----------------------------",
     ]
     for ln in lines:
         _print_line("[dim]" + ln + "[/dim]")
-
 
 async def scrape(args):
     """PEOPLE / PAGES mode. Exit codes: 0 complete / 2 incomplete."""
