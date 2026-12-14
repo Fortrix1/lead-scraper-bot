@@ -1,48 +1,59 @@
 #!/usr/bin/env python3
 """
-fb_scraper.py - Facebook people/pages/posts scraper (v13 - content-inspecting).
+fb_scraper.py - Facebook people/pages/posts scraper (v14 - content-inspecting,
+search-page expansion, verified see-more, honest diagnostics + exit codes).
 
 WHAT CHANGED IN THIS VERSION (read this first):
-  1. SEPARATE LIMITS (the big one):
-       --max N          how many QUALIFYING results you want back
-       --inspect-max M  how many search-result CANDIDATES the scraper may
-                        inspect to find them (default 200)
-     Before, --max controlled both, so "give me 20" inspected exactly 20
-     cards and stopped. Now it keeps inspecting (up to --inspect-max) until
-     it finds 20 that genuinely match, Facebook stops giving results, or a
-     real technical limit is hit. Diagnostics report which one happened.
-  2. CONTENT INSPECTION, NOT JUST LINK RECOGNITION:
-     Every mode now inspects the actual result-card content:
-       POSTS:   collects each result card's text + every href in it, expands
-                "See more" inside the card, opens the post when needed, reads
-                the FULL post text, the real href destinations (so
-                DANIAL.myshopify.com or a clickable link whose destination
-                contains myshopify.com counts even when the keyword is NOT
-                visible as plain text), the exact data-utime timestamp, and
-                the AUTHOR profile (kept separate from the post permalink).
-       PAGES:   keyword is matched against the card text AND the public
-                website link / About info / links embedded in public posts
-                surfaced on the search card - not just the Page name.
-       PEOPLE:  same - public bio / intro / website link / embedded post
-                links on the card all count, not just the profile name.
-  3. DOMAIN-AWARE MATCHING:
-       keyword "myshopify.com" matches  DANIAL.myshopify.com,
-       https://example.myshopify.com, any URL whose HOST contains it.
-       Fuzzy (~90%) matching is used for plain-text keywords only, never
-       for URLs/domains (avoids false positives).
-     Every kept result records WHY it matched (match_type + match_evidence).
-  4. ROBUST URL CLASSIFICATION: post permalinks, personal profiles, Pages,
-     groups and external sites are kept in SEPARATE buckets - no single
-     restrictive regex silently throwing valid links away.
-  5. DATE FILTER APPLIED AFTER INSPECTION (posts): candidates are inspected
-     first, the real publication timestamp is read, THEN the selected range
-     is applied - and the search CONTINUES until the requested count is
-     reached or the inspection limit is hit.
-  6. DIAGNOSTICS: a counters block (cards detected, anchors extracted,
-     candidates inspected, matches, rejects per filter, limit reached, ...)
-     is printed, saved into the JSON as "_diag", and shown by the daemon.
-
-Everything else (session handling, login, verify, filters) is unchanged.
+  1. POST CANDIDATE DISCOVERY REWRITTEN. The old code assumed every result
+     lives in [role='article'] and that every post link matches one of a few
+     strict URL shapes. Facebook often renders neither. The new collector
+     walks EVERY anchor in the main column, climbs to a container (role=article
+     when present, otherwise the smallest ancestor with real text), reads the
+     card's full innerText and every href inside it, and accepts a card when
+     ANY of its hrefs is a post-shaped link. Multiple URL shapes are accepted
+     (permalink.php, /posts/, /videos/, /photos/, photo.php?fbid=, pfbid...).
+  2. REAL "SEE MORE" EXPANSION, IN BOTH PLACES, WITH VERIFICATION:
+       A. Search-results stage: after every couple of scroll passes, every
+          visible "See more" control inside the main column is clicked (scoped
+          to the column - never page chrome), then the column's text length
+          is re-measured. A click only counts as an expansion when the text
+          actually GREW. Repeats while text keeps growing (max rounds).
+       B. Opened-post stage: the same verified expansion runs inside the
+          post before anything is read. Controls found / clicked / failed /
+          posts actually expanded / still truncated are tracked separately in
+          DIAG.
+  3. FULL POST + AUTHOR EXTRACTION:
+       - Complete post text (50k cap, flagged if hit) - no 2000-char preview.
+       - Author: the VISIBLE name on the post (h2/h3/h4/strong link text),
+         never just the URL slug; the author's profile/Page URL is kept
+         separate from the post permalink and verified not to be the post.
+       - Publication date/time from data-utime + the human-readable label.
+       - External links with their real href destinations AND anchor text.
+  4. DOMAIN-AWARE KEYWORD MATCHING (fixed false positive):
+       keyword "myshopify.com" matches danial.myshopify.com and any URL whose
+       HOST ENDS WITH the keyword (true subdomain match only). It does NOT
+       match myshopify.com.evil.com or notmyshopify.com - same characters in
+       the middle are not a match. Plain-text keywords still get exact,
+       keyword-in-url, and ~90% fuzzy (text-only) matching.
+  5. SEPARATE LIMITS unchanged: --inspect-max candidates (default 200) vs
+     --max qualifying results (default 20).
+  6. DIAGNOSTICS + HONEST EXIT CODES:
+       0 = search completed (including Facebook's genuine "no results" state)
+       2 = search INCOMPLETE (results not loaded / extraction failure /
+           restriction / inspection limit hit with fewer than requested)
+       1 = crash
+     The actual search page is screenshotted + saved as HTML at the point of
+     failure, with final URL, title, body sample, container/anchor counts and
+     a classified reason (results_not_loaded | extraction_no_containers |
+     extraction_no_post_link_match | restricted:* | facebook_exposed_no_results
+     | inspection_limit_reached | facebook_exposed_limited_candidates).
+     fb_scraper_job.py reports partial results as PARTIAL instead of
+     discarding them.
+  7. WINDOWS-SAFE OUTPUT: stdout/stderr reconfigured with errors="replace",
+     and every diagnostic line goes through _print_line() which can never
+     raise UnicodeEncodeError.
+  8. All JavaScript embedded in Python strings is raw (r"") so no invalid
+     escape-sequence warnings are emitted.
 """
 import argparse, asyncio, csv, json, random, re, sys, time
 from difflib import SequenceMatcher
@@ -56,9 +67,6 @@ from rich.console import Console
 console = Console()
 
 # ── Windows console safety (fixes UnicodeEncodeError 'charmap'/CP1252) ──
-# Diagnostics must never crash the scraper. On Windows, force stdout/stderr
-# to REPLACE characters the console cannot encode instead of raising, and
-# _print_line() below adds a second layer of protection.
 if sys.platform == "win32":
     for _stream in (sys.stdout, sys.stderr):
         try:
@@ -68,8 +76,7 @@ if sys.platform == "win32":
 
 
 def _print_line(text):
-    """Print one diagnostic line. Never raises UnicodeEncodeError: falls back
-    to the console encoding with replacement characters (keeps the info)."""
+    """Print one diagnostic line. Never raises UnicodeEncodeError."""
     try:
         console.print(text)
     except UnicodeEncodeError:
@@ -79,17 +86,16 @@ def _print_line(text):
             print(plain.encode(enc, errors="replace").decode(enc, errors="replace"))
         except Exception:
             print(plain.encode("ascii", errors="backslashreplace").decode("ascii"))
-# Anchored to THIS file's folder, never the caller's working directory -
-# maps_daemon.py may be started from anywhere.
+
 STATE_FILE = Path(__file__).resolve().parent / "fb_state.json"
 DEBUG_DIR = Path(__file__).resolve().parent / "fb_debug"
-UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
 STEALTH_ARGS = [
     "--disable-blink-features=AutomationControlled",
     "--no-sandbox",
     "--disable-dev-shm-usage",
 ]
-# Kill the automation tell that Facebook's challenge JS looks for.
 STEALTH_INIT = (
     "Object.defineProperty(navigator, 'webdriver', {get: () => undefined});"
 )
@@ -127,28 +133,33 @@ MONTHS = ["January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December"]
 MONTH_INDEX = {m.lower(): i + 1 for i, m in enumerate(MONTHS)}
 
-# All user-facing dates and all selected-range boundaries are interpreted
-# in Africa/Lagos (per spec). data-utime timestamps are converted into this
-# zone before any comparison.
 LAGOS = ZoneInfo("Africa/Lagos")
 
 CHALLENGE_URL_BITS = ("checkpoint", "two_step_verification", "confirm", "challenge", "devices")
 
+# Full-text cap for stored post text. Nothing smaller is ever silently used;
+# when the cap is hit, text_truncated=True is recorded and reported.
+TEXT_CAP = 50000
+EXTERNAL_LINK_CAP = 60
+
 # ------------------------------------------------------------------
-# DIAGNOSTICS (requirement #10): one shared counters block per run.
+# DIAGNOSTICS: one shared counters block per run.
 # ------------------------------------------------------------------
 DIAG = {
     "mode": "", "keyword": "", "search_url": "",
     "result_cards_detected": 0, "candidates_inspected": 0,
     "anchors_extracted": 0, "post_urls": 0, "profile_urls": 0,
     "page_urls": 0, "group_urls": 0, "external_urls": 0,
-    "see_more_found": 0, "see_more_expanded": 0,
+    "see_more_found": 0, "see_more_clicked": 0, "see_more_failed": 0,
+    "see_more_expanded": 0, "posts_expanded": 0, "still_truncated": 0,
     "keyword_matches": 0, "rejected_no_keyword_match": 0,
     "rejected_date": 0, "rejected_country": 0,
     "rejected_age": 0, "rejected_activity": 0,
     "qualifying_results": 0,
     "inspection_limit": 0, "inspection_limit_reached": False,
     "search_incomplete": False, "incomplete_reason": "",
+    "result_containers": 0, "anchors_total": 0,
+    "final_url": "", "page_title": "", "body_sample": "", "restriction": "",
 }
 
 
@@ -157,8 +168,7 @@ def _diag_bump(key, n=1):
 
 
 # ------------------------------------------------------------------
-# KEYWORD MATCHING (requirement #4/#6): text, URLs, subdomains, fuzzy.
-# Returns {"type": ..., "evidence": ...} or None. Never blind-fuzzy URLs.
+# KEYWORD MATCHING: text, URL destinations, true subdomains, fuzzy text.
 # ------------------------------------------------------------------
 _DOMAINISH_RE = re.compile(r"^[a-z0-9][a-z0-9.\-]*\.[a-z]{2,}$")
 
@@ -169,24 +179,19 @@ def keyword_is_domain(kw):
 
 
 def _host_matches_keyword(host, kw):
+    """True ONLY for an exact host match or a true subdomain match.
+    myshopify.com matches: myshopify.com, danial.myshopify.com.
+    It does NOT match: notmyshopify.com, myshopify.com.evil.com."""
     host = (host or "").lower().split(":")[0]
     host = re.sub(r"^www\.", "", host)
     kw = re.sub(r"^www\.", "", (kw or "").strip().lower())
     if not host or not kw:
         return False
-    return host == kw or host.endswith("." + kw) or (("." + kw + ".") in host)
+    return host == kw or host.endswith("." + kw)
 
 
 def match_evidence(text, hrefs, keyword):
-    """Decide whether a candidate (card or post) is relevant to the keyword.
-
-    Order of checks (cheapest first, all recorded):
-      domain keyword -> any href HOST containing it (subdomain-aware)
-                     -> plain text mention
-      plain keyword  -> exact case-insensitive text
-                     -> keyword inside any URL string
-                     -> ~90% fuzzy token match (text only, never URLs)
-    """
+    """Why a candidate (card or post) matches the keyword, or None."""
     kw = (keyword or "").strip()
     if not kw:
         return None
@@ -209,7 +214,12 @@ def match_evidence(text, hrefs, keyword):
     if kw_l in tl:
         return {"type": "text", "evidence": kw_l}
     for h in hrefs:
-        if kw_l in h.lower():
+        hl = h.lower()
+        if kw_l in hl:
+            return {"type": "keyword_in_url", "evidence": h}
+        # Multi-word keywords also match URL slugs where Facebook/webmasters
+        # use hyphens or underscores instead of spaces.
+        if " " in kw_l and kw_l in re.sub(r"[-_/]+", " ", hl):
             return {"type": "keyword_in_url", "evidence": h}
     tokens = re.findall(r"[a-z0-9']{3,}", tl)
     for t in tokens:
@@ -220,8 +230,7 @@ def match_evidence(text, hrefs, keyword):
 
 
 # ------------------------------------------------------------------
-# URL CLASSIFICATION (requirement #9): keep buckets separate, never one
-# restrictive regex that throws valid links away.
+# URL CLASSIFICATION: separate buckets, never one restrictive regex.
 # Returns (kind, clean_url): post | profile | page | group | external | fb_other
 # ------------------------------------------------------------------
 def classify_link(url):
@@ -240,7 +249,8 @@ def classify_link(url):
     if not fb:
         return "external", u
     if re.match(r"^/permalink\.php", path) or "/posts/" in path \
-            or re.search(r"/videos/|/photo(?:\.php)?|/pfbid", path):
+            or "/videos/" in path or "/photos/" in path \
+            or re.search(r"/photo(\.php)?|/pfbid", path):
         return "post", u
     if "/groups/" in path:
         return "group", u
@@ -248,13 +258,11 @@ def classify_link(url):
         return "page", u
     slug = path.strip("/").split("/")[0]
     if slug and slug not in EXCLUDED_SLUGS and not slug.endswith(".php"):
-        # /username or /profile.php?id=... - root-level profile-or-page.
         return "profile", u
     return "fb_other", u
 
 
 def bucket_links(hrefs):
-    """Split raw hrefs into the diagnostic buckets + dedup, keeping order."""
     buckets = {"post": [], "profile": [], "page": [], "group": [],
                "external": [], "fb_other": []}
     seen = set()
@@ -285,8 +293,6 @@ def state_has_login(state_path=STATE_FILE):
 
 
 def cookie_editor_to_playwright(raw):
-    """Convert a Cookie-Editor (or similar) JSON export into Playwright
-    cookie objects."""
     now = time.time()
     out = []
     for c in raw:
@@ -315,11 +321,6 @@ def cookie_editor_to_playwright(raw):
 
 
 async def _launch_browser(p, prefer_headed=True):
-    """Launch headed when possible (looks like a real user session, which
-    stops Facebook device-checkpointing the login). Tries REAL Google Chrome
-    first - it renders 'I\'m not a robot' / 2FA challenges properly and looks
-    like the user\'s everyday device; falls back to bundled Chromium, then to
-    headless only when there is genuinely no display."""
     if prefer_headed:
         try:
             return await p.chromium.launch(channel="chrome", headless=False,
@@ -329,13 +330,12 @@ async def _launch_browser(p, prefer_headed=True):
         try:
             return await p.chromium.launch(headless=False, args=STEALTH_ARGS)
         except Exception:
-            pass   # no display (CI without xvfb) -> headless fallback
+            pass
     return await p.chromium.launch(headless=True, args=STEALTH_ARGS)
 
 
-async def _new_context(p, storage_state=None):
-    """Fresh context with a full, consistent browser fingerprint + stealth."""
-    browser = await _launch_browser(p, prefer_headed=True)
+async def _new_context(p, storage_state=None, headless=False):
+    browser = await _launch_browser(p, prefer_headed=not headless)
     ctx = await browser.new_context(
         user_agent=UA,
         viewport={"width": 1366, "height": 900},
@@ -349,8 +349,6 @@ async def _new_context(p, storage_state=None):
 
 
 def _dump_debug(page, status, url, title, cookie_names):
-    """Write screenshot + HTML + a plain-text report so a failed check is
-    diagnosable instead of a blind 'expired/invalid'."""
     try:
         DEBUG_DIR.mkdir(exist_ok=True)
         txt = (f"status: {status}\nfinal url: {url}\npage title: {title}\n"
@@ -362,10 +360,6 @@ def _dump_debug(page, status, url, title, cookie_names):
 
 
 async def _verify_once(debug=False):
-    """Single verification pass. Returns 'ok' | 'checkpoint' | 'not_logged_in'
-    | 'error'. 'error' means the BROWSER itself could not complete the check
-    (launch/display/network) - it is NOT proof the session is dead, and must
-    never be reported as "no active login"."""
     try:
         async with async_playwright() as p:
             browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
@@ -411,9 +405,6 @@ async def _verify_once(debug=False):
 
 
 async def verify_session_report(debug=False):
-    """Report: 'ok' | 'checkpoint' | 'not_logged_in' | 'missing'.
-    Runs ONE headed verification pass (headed = far less likely to trip
-    Facebook's new-device detection than the old headless loop)."""
     if not STATE_FILE.exists():
         return "missing"
     if not state_has_login():
@@ -422,10 +413,8 @@ async def verify_session_report(debug=False):
 
 
 async def verify_detailed():
-    """CLI-facing detailed check with full diagnostics."""
     console.print(f"[dim]state file: {STATE_FILE}[/dim]")
     names = session_cookie_names()
-    have = {"c_user", "xs"} & names
     console.print(f"cookies in state: {sorted(names) if names else '(none)'}")
     if not state_has_login():
         console.print("[red]No c_user/xs login cookies in fb_state.json.[/red]")
@@ -433,40 +422,28 @@ async def verify_detailed():
     console.print("[dim]Checking facebook.com with a real (headed) browser...[/dim]")
     status = await verify_session_report(debug=True)
     if status == "ok":
-        console.print("[green]✅ SESSION OK - login cookies survived a real page load.[/green]")
-        console.print("[dim]   Cloud mode (GitHub Actions): copy this file\'s content into the[/dim]")
-        console.print("[dim]   repo secret FB_STATE_JSON  (Windows: type fb_state.json prints it)[/dim]")
-        console.print("[dim]   and set the secret ALLOW_FB_ON_GITHUB = true.[/dim]")
-        console.print("[dim]   ⚠️ GitHub\'s IP is a NEW device to Facebook - it can still get[/dim]")
-        console.print("[dim]   challenged there; PC mode is the safest. Re-run this verify after[/dim]")
-        console.print("[dim]   any cookie refresh.[/dim]")
+        console.print("[green]SESSION OK - login cookies survived a real page load.[/green]")
     elif status == "checkpoint":
-        console.print("[yellow]⚠️ CHECKPOINT - Facebook wants verification on this session.[/yellow]")
+        console.print("[yellow]CHECKPOINT - Facebook wants verification on this session.[/yellow]")
         console.print(f"[yellow]   See {DEBUG_DIR}\\verify.png to see the exact page.[/yellow]")
     elif status == "error":
-        console.print("[red]❌ CHECK FAILED - the browser itself could not complete the page load.[/red]")
-        console.print("[red]   This is a machine/display/network problem on THIS computer, NOT a dead[/red]")
-        console.print("[red]   Facebook session. Fix the browser/display first, then re-run.[/red]")
-        return
+        console.print("[red]CHECK FAILED - the browser itself could not load the page.[/red]")
+        console.print("[red]   Machine/display/network problem here, NOT a dead session.[/red]")
     else:
-        console.print("[red]❌ NOT LOGGED IN - Facebook cleared c_user/xs during the page load.[/red]")
-        console.print(f"[red]   Debug artifacts: {DEBUG_DIR}\\ (verify.png / verify.html / verify.txt)[/red]")
-        console.print("[yellow]   This almost always means one of:[/yellow]")
-        console.print("[yellow]   1. The export wasn\'t made while the News Feed was fully loaded.[/yellow]")
-        console.print("[yellow]   2. A 'Was this you?' / new-device alert is waiting in your real[/yellow]")
-        console.print("[yellow]      browser - open facebook.com there, approve it, tick[/yellow]")
-        console.print("[yellow]      'Save this browser', THEN export + import once.[/yellow]")
-        console.print("[yellow]   3. Don\'t re-run this check in a loop - each run looks like a[/yellow]")
-        console.print("[yellow]      new device and re-kills the session.[/yellow]")
+        console.print("[red]NOT LOGGED IN - Facebook cleared c_user/xs during the page load.[/red]")
+        console.print(f"[red]   Debug artifacts: {DEBUG_DIR}\\[/red]")
 
 
 def year_from_text(txt):
-    if not txt: return None
+    if not txt:
+        return None
     m = re.search(r"(19|20)\d{2}", txt)
     return int(m.group(0)) if m else None
 
+
 def age_from_year(y):
     return datetime.now().year - y if y else None
+
 
 def _consider_earlier(best, cand):
     if cand is None:
@@ -477,13 +454,6 @@ def _consider_earlier(best, cand):
 
 
 def latest_post_ts(text, now=None):
-    """Best-effort timestamp of the MOST RECENT visible post, as an AWARE
-    datetime in Africa/Lagos, or None when nothing date-like is visible.
-
-    Only the relative/absolute labels Facebook prints next to posts are
-    used ("just now", "Yesterday", "5h", "3 days", "March 14",
-    "November 3, 2026 at 14:32") - never arbitrary years scraped from the
-    whole page text."""
     if not text:
         return None
     now = (now or datetime.now(LAGOS)).astimezone(LAGOS)
@@ -525,10 +495,9 @@ def latest_post_ts(text, now=None):
 
 
 def post_in_range(ts, start_date, end_date):
-    """Inclusive selected-range test, Africa/Lagos boundaries:
-    start_date <= post < day_after_end. `ts` = Unix seconds from data-utime.
+    """Inclusive selected-range test, Africa/Lagos boundaries.
     A post with no verified timestamp is NOT a verified match when a range
-    is selected (spec: exclude unverified dates from verified matches)."""
+    is selected."""
     if start_date is None and end_date is None:
         return True
     if not ts:
@@ -545,7 +514,6 @@ def post_in_range(ts, start_date, end_date):
 
 
 def last_post_days_ago(text):
-    """Back-compat shim: whole days between the latest visible post and now."""
     ts = latest_post_ts(text)
     if ts is None:
         return None
@@ -555,6 +523,7 @@ def last_post_days_ago(text):
 
 async def human_pause(a=1.5, b=4.0):
     await asyncio.sleep(random.uniform(a, b))
+
 
 async def dismiss_overlays(page):
     for sel in CONSENT_BUTTONS:
@@ -568,11 +537,10 @@ async def dismiss_overlays(page):
 
 
 async def doctor():
-    """One-shot health check of the saved session."""
     await verify_detailed()
 
+
 async def login(cookies_file=None):
-    """Two ways to get a session - see module docstring."""
     if cookies_file:
         return await login_from_cookies(cookies_file)
 
@@ -583,11 +551,8 @@ async def login(cookies_file=None):
                         wait_until="domcontentloaded", timeout=60000)
         console.print("[yellow]A Chrome window just opened (your real Chrome if installed).[/yellow]")
         console.print("[yellow]  1. Log in to Facebook IN THAT WINDOW.[/yellow]")
-        console.print("[yellow]  2. If Facebook shows 'I\'m not a robot' / verification /[/yellow]")
-        console.print("[yellow]     2FA, COMPLETE it in that same window - those challenges[/yellow]")
-        console.print("[yellow]     usually do NOT render in an automated browser.[/yellow]")
-        console.print("[yellow]  3. Wait until your News Feed (home page) is FULLY loaded,[/yellow]")
-        console.print("[yellow]     then press ENTER here.[/yellow]")
+        console.print("[yellow]  2. Complete any 'I'm not a robot' / verification / 2FA IN that window.[/yellow]")
+        console.print("[yellow]  3. Wait until your News Feed is FULLY loaded, then press ENTER here.[/yellow]")
 
         saved = False
         for attempt in range(3):
@@ -599,17 +564,13 @@ async def login(cookies_file=None):
                 break
             url = page.url
             if any(bit in url for bit in CHALLENGE_URL_BITS):
-                console.print(f"[red]You\'re still on the verification page ({url[:70]}...)[/red]")
-                console.print("[red]Finish it in the browser window - full News Feed first -[/red]")
-                console.print("[red]then press ENTER again. ({}/3)[/red]".format(attempt + 1))
+                console.print(f"[red]Still on the verification page ({url[:70]}...)[/red]")
+                console.print(f"[red]Finish it in the browser window, then press ENTER again. ({attempt + 1}/3)[/red]")
             else:
-                console.print("[red]No login session detected yet (no c_user/xs cookies).[/red]")
-                console.print("[red]Make sure you\'re fully logged in inside the window, then[/red]")
-                console.print("[red]press ENTER again. ({}/3)[/red]".format(attempt + 1))
+                console.print(f"[red]No login session detected yet. ({attempt + 1}/3)[/red]")
         if not saved:
             console.print("[red]No verified login after 3 attempts - nothing was saved.[/red]")
-            console.print("[red]Tip: solve the verification in your normal browser and use:[/red]")
-            console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
+            console.print("[red]Tip: python fb_scraper.py login --cookies cookies.json[/red]")
             await browser.close()
             return
 
@@ -621,72 +582,36 @@ async def login(cookies_file=None):
             await ctx.storage_state(path=str(STATE_FILE))
             console.print("[green]Session verified (c_user + xs) - saved to fb_state.json[/green]")
         else:
-            console.print("[yellow]Login cookies vanished after reload - Facebook likely[/yellow]")
-            console.print("[yellow]still wants verification. Nothing saved; try again.[/yellow]")
+            console.print("[yellow]Login cookies vanished after reload - nothing saved; try again.[/yellow]")
         await browser.close()
 
 
 async def login_from_cookies(path):
-    """Import a Cookie-Editor export made in your normal browser WHILE the
-    News Feed was fully loaded, then verify with a REAL browser once.
-
-    IMPORTANT: run this ONCE per export. Re-running it in a loop makes
-    Facebook see a new device on every attempt and kills the session -
-    that loop is what produced 7 straight 'expired/invalid' results."""
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except Exception as e:
-        console.print(f"[red]Couldn\'t read {path}: {e}[/red]")
+        console.print(f"[red]Couldn't read {path}: {e}[/red]")
         return
     if not isinstance(raw, list):
-        console.print("[red]That doesn\'t look like a Cookie-Editor export (expected a JSON list).[/red]")
+        console.print("[red]That doesn't look like a Cookie-Editor export (expected a JSON list).[/red]")
         return
     cookies = cookie_editor_to_playwright(raw)
     if not cookies:
         console.print("[red]No unexpired facebook.com cookies found in that file.[/red]")
-        console.print("[red]Make sure you exported from the facebook.com tab while[/red]")
-        console.print("[red]logged in, then try again.[/red]")
         return
-    names = {c["name"] for c in cookies}
-    if not {"c_user", "xs"} <= names:
-        console.print("[yellow]Warning: the export has no c_user/xs login cookies -[/yellow]")
-        console.print("[yellow]it probably wasn\'t exported while logged in. Continuing anyway.[/yellow]")
     STATE_FILE.write_text(json.dumps({"cookies": cookies, "origins": []}, indent=2),
                           encoding="utf-8")
     console.print(f"[green]Imported {len(cookies)} facebook.com cookies -> fb_state.json[/green]")
-    console.print("[dim]Verifying with a real (headed) browser...[/dim]")
     status = await verify_session_report(debug=True)
     if status == "ok":
-        console.print("[green]✅ Session works - the daemon can use it now.[/green]")
-        console.print("[dim]   Don\'t re-run this command to 'test' it - each run looks like[/dim]")
-        console.print("[dim]   a new device. If searches fail later, use `python fb_scraper.py verify`.[/dim]")
+        console.print("[green]Session works - the daemon can use it now.[/green]")
     elif status == "checkpoint":
-        console.print("[yellow]⚠️ Facebook still wants verification on this session.[/yellow]")
-        console.print(f"[yellow]   Look at {DEBUG_DIR}\\verify.png - that\'s the page Facebook served.[/yellow]")
-        console.print("[yellow]   1. Open facebook.com in your NORMAL browser (same account)[/yellow]")
-        console.print("[yellow]   2. Complete the 2FA/CAPTCHA there, approve any 'Was this you?'[/yellow]")
-        console.print("[yellow]      alert and tick 'Save this browser'[/yellow]")
-        console.print("[yellow]   3. Re-export the cookies ONCE and run this command ONCE more.[/yellow]")
-        console.print("[yellow]   The imported fb_state.json was kept - don\'t delete it.[/yellow]")
-    elif status == "missing":
-        console.print("[red]State file wasn\'t written - check permissions.[/red]")
+        console.print("[yellow]Facebook still wants verification on this session.[/yellow]")
     else:
-        console.print("[yellow]⚠️ Facebook cleared the login cookies during the page load.[/yellow]")
-        console.print(f"[yellow]   Debug: {DEBUG_DIR}\\verify.png / verify.txt[/yellow]")
-        console.print("[yellow]   The cookies were imported fine - Facebook rejected the login.[/yellow]")
-        console.print("[yellow]   Usual causes, in order:[/yellow]")
-        console.print("[yellow]   1. The export was made on a tab that wasn\'t the loaded News Feed[/yellow]")
-        console.print("[yellow]      (e.g. a checkpoint/login screen). Re-export while the feed is up.[/yellow]")
-        console.print("[yellow]   2. A device alert is pending in your real browser - approve it,[/yellow]")
-        console.print("[yellow]      tick 'Save this browser', THEN re-export once.[/yellow]")
-        console.print("[yellow]   3. The account itself is flagged (very common on brand-new[/yellow]")
-        console.print("[yellow]      accounts) - warm it up by using it normally for a few days.[/yellow]")
-        console.print("[yellow]   fb_state.json was kept; the daemon will refuse to scrape only[/yellow]")
-        console.print("[yellow]   if the session is truly dead at search time.[/yellow]")
+        console.print("[yellow]Facebook cleared the login cookies during the page load.[/yellow]")
 
 
 async def extract_profile(page, url, kind):
-    """Visit a profile/page, then its About tab, and pull public fields."""
     rec = {"url": url, "type": kind, "name": None, "location": None,
            "about_location": None, "website": None, "email": None, "phone": None,
            "earliest_year": None, "inferred_age_years": None, "created": None,
@@ -744,8 +669,6 @@ async def extract_profile(page, url, kind):
                 rec["earliest_year"] = y
                 rec["inferred_age_years"] = age_from_year(y)
         else:
-            # Account age must come from the REAL "Joined Facebook" date shown in
-            # About - never from arbitrary years elsewhere on the page.
             joined_src = rec.get("joined") or ""
             y = None
             m = re.search(r"([A-Z][a-z]+)\s+(\d{1,2}),\s*((?:19|20)\d{2})", joined_src)
@@ -767,118 +690,218 @@ async def extract_profile(page, url, kind):
                 rec["inferred_age_years"] = age_from_year(y)
                 rec["joined_source"] = "About: Joined Facebook"
             else:
-                # Unknown stays unknown - it must never count as a verified match.
                 rec["joined_source"] = "unknown"
     except Exception as e:
         rec["error"] = str(e)[:120]
     return rec
 
 
-def extract_result_links(hrefs):
-    links = set()
-    for h in hrefs:
-        if not h:
-            continue
-        base = h.split("?")[0].rstrip("/")
-        m = re.match(r"^https://(?:www\.)?facebook\.com/([A-Za-z0-9._-]+)$", base)
-        if not m:
-            continue
-        slug = m.group(1)
-        if slug.lower() in EXCLUDED_SLUGS or slug.startswith("profile.php"):
-            continue
-        links.add(base)
-    return links
-
-
 # ------------------------------------------------------------------
-# POSTS MODE (rewritten): inspect card CONTENT, expand "See more", open the
-# post when needed, match keyword against text AND real href destinations
-# (subdomain-aware), separate candidate-limit from result-limit, full diag.
+# POSTS MODE
 # ------------------------------------------------------------------
+# Post-shaped URLs. ANY of these marks a post link; they are used together
+# with the in-page collector so a markup change in one place doesn't kill
+# discovery.
 POST_LINK_RES = [
-    r"^https://(?:www\.)?facebook\.com/permalink\.php\?story_fbid=\d+",
-    r"^https://(?:www\.)?facebook\.com/[A-Za-z0-9.]+/posts/(?:pfbid[A-Za-z0-9_-]+|\d+)",
-    r"^https://(?:www\.)?facebook\.com/[A-Za-z0-9.]+/videos/(?:pfbid[A-Za-z0-9_-]+|\d+)",
-    r"^https://(?:www\.)?facebook\.com/photo(?:\.php)?\?fbid=\d+",
-    r"^https://(?:www\.)?facebook\.com/pfbid[A-Za-z0-9_-]+",
+    r"permalink\.php\?[^#]*story_fbid=\d+",
+    r"/posts/(?:pfbid[\w-]+|\d+)(?:[/?#]|$)",
+    r"/videos/(?:pfbid[\w-]+|\d+)(?:[/?#]|$)",
+    r"/photos/(?:pfbid[\w-]+|[^\s?#]+)(?:[/?#]|$)",
+    r"/photo(?:\.php)?\?[^#]*fbid=\d+",
+    r"facebook\.com/pfbid[\w-]+",
 ]
 POST_LINK_SKIP = {"permalink.php", "photo.php", "watch", "login.php", "home.php"}
 
 
 def is_post_link(h):
     h = (h or "").split("#")[0]
-    return any(re.match(p, h) for p in POST_LINK_RES)
+    if not h:
+        return False
+    if "facebook.com" not in h and not h.startswith("/"):
+        return False
+    return any(re.search(p, h) for p in POST_LINK_RES)
 
 
-async def _expand_see_more(page):
-    """Click every visible 'See more' control inside the main column (up to
-    6 rounds). Counts found/expanded into DIAG. Never touches nav buttons -
-    we scope to [role='main'] and match the exact label."""
-    for _ in range(6):
-        clicked = False
+# JavaScript: collect result cards from the LIVE search page. Every anchor in
+# the main column is examined; each card contributes its full visible text and
+# every href inside it. A card qualifies when any href is post-shaped.
+CARD_COLLECT_JS = r"""() => {
+    const main = document.querySelector("[role='main']") || document.body;
+    const out = [];
+    const seenCards = new Set();
+    const postish = (h) => {
+        if (!h) return false;
+        return /permalink\.php\?[^#]*story_fbid=\d+/.test(h)
+            || /\/posts\/(pfbid[\w-]+|\d+)(?:[/?#]|$)/.test(h)
+            || /\/videos\/(pfbid[\w-]+|\d+)(?:[/?#]|$)/.test(h)
+            || /\/photos\/(pfbid[\w-]+|[^\s?#]+)(?:[/?#]|$)/.test(h)
+            || /\/photo(?:\.php)?\?[^#]*fbid=\d+/.test(h)
+            || /facebook\.com\/pfbid[\w-]+/.test(h);
+    };
+    const anchors = Array.from(main.querySelectorAll("a[href]"));
+    for (const a of anchors) {
+        let card = a.closest("[role='article']");
+        if (!card) {
+            card = a.parentElement;
+            for (let i = 0; i < 8 && card && card !== main; i++) {
+                if ((card.innerText || "").length > 120) break;
+                card = card.parentElement;
+            }
+        }
+        if (!card || card === main || seenCards.has(card)) continue;
+        seenCards.add(card);
+        const hrefs = Array.from(card.querySelectorAll("a[href]"))
+                           .map(x => x.href).slice(0, 100);
+        const post = hrefs.find(postish) || (postish(a.href) ? a.href : null);
+        out.push({text: (card.innerText || "").slice(0, 8000),
+                  hrefs: hrefs, post: post});
+    }
+    return out;
+}"""
+
+# JavaScript: author name + profile URL from the OPENED post. Prefers the
+# visible name (heading/strong link text) over the URL slug, and never
+# returns the post URL itself as the author link.
+AUTHOR_JS = r"""() => {
+    const main = document.querySelector("[role='main']");
+    const art = main ? (main.querySelector("[role='article']") || main) : document;
+    const skip = new Set(["permalink.php","photo.php","watch","login.php",
+                          "home.php","profile.php","watch"]);
+    const pick = (a) => {
+        if (!a) return null;
+        const h = a.getAttribute("href") || "";
+        if (!h || h.startsWith("#") || h.startsWith("javascript:")) return null;
+        let u;
+        try { u = new URL(h, location.href); } catch (e) { return null; }
+        if (!/(^|\.)facebook\.com$/.test(u.hostname) && !u.hostname.endsWith(".fb.com")) return null;
+        const path = u.pathname.replace(/\/+$/, "");
+        if (!/^\/[A-Za-z0-9.]/.test(path)) return null;
+        const slug = (path.split("/")[1] || "").toLowerCase();
+        if (!slug || skip.has(slug)) return null;
+        if (path.includes("/posts/") || path.includes("/videos/") ||
+            path.includes("/photos/") || path.includes("/permalink.php")) return null;
+        const name = (a.innerText || "").trim().split("\n")[0].trim().slice(0, 120);
+        return {url: u.origin + path, name: name || slug};
+    };
+    for (const sel of ["h2 a[href]", "h3 a[href]", "h4 a[href]", "strong a[href]"]) {
+        const r = pick(art.querySelector(sel));
+        if (r) return r;
+    }
+    for (const a of art.querySelectorAll("a[href]")) {
+        const r = pick(a);
+        if (r) return r;
+    }
+    return {url: null, name: null};
+}"""
+
+SEE_MORE_SEL = "text=/^see more$/i"
+
+
+async def _read_main_text_len(page, scope="[role='main']"):
+    try:
+        root = page.locator(scope).first
+        if await root.count() == 0:
+            return 0
+        txt = await root.inner_text()
+        return len(txt or "")
+    except Exception:
+        return 0
+
+
+async def _expand_see_more(page, scope="[role='main']", max_rounds=5):
+    """Click visible 'See more' controls inside `scope` and VERIFY that the
+    text actually grew. Scoped to the relevant post/column only - never page
+    chrome. A click is only counted as expanded when the measured text length
+    increases. Returns per-control counters in DIAG.
+    A post is 'still_truncated' when a 'See more' control remains after the
+    final round."""
+    prev_len = await _read_main_text_len(page, scope)
+    for _ in range(max_rounds):
         try:
-            btns = page.locator("[role='main'] >> text=/^See more$/i")
-            n = await btns.count()
-            if n:
-                _diag_bump("see_more_found", n)
-            for i in range(min(n, 4)):
-                try:
-                    if await btns.nth(i).is_visible(timeout=800):
-                        await btns.nth(i).click(timeout=1500)
-                        _diag_bump("see_more_expanded")
-                        clicked = True
-                        await page.wait_for_timeout(500)
-                except Exception:
-                    continue
+            controls = page.locator(f"{scope} >> {SEE_MORE_SEL}")
+            n = await controls.count()
         except Exception:
-            pass
+            break
+        if n == 0:
+            break
+        _diag_bump("see_more_found", n)
+        clicked = False
+        for i in range(min(n, 10)):
+            try:
+                c = controls.nth(i)
+                if not await c.is_visible(timeout=600):
+                    continue
+                await c.click(timeout=1500)
+                _diag_bump("see_more_clicked")
+                clicked = True
+                await page.wait_for_timeout(400)
+            except Exception:
+                _diag_bump("see_more_failed")
         if not clicked:
             break
-    await human_pause(0.8, 1.6)
+        await page.wait_for_timeout(700)
+        new_len = await _read_main_text_len(page, scope)
+        if new_len > prev_len:
+            _diag_bump("see_more_expanded")
+            prev_len = new_len
+        if new_len <= prev_len and not clicked:
+            break
+    try:
+        remaining = await page.locator(f"{scope} >> {SEE_MORE_SEL}").count()
+        if remaining and remaining > 0:
+            _diag_bump("still_truncated")
+            return False
+    except Exception:
+        pass
+    return True
 
 
 async def extract_post(page, url):
-    """Visit one post permalink -> author, author URL, exact timestamp, FULL
-    text (after 'See more' expansion), and the classified link buckets:
-    post permalink / author profile / external links are never confused."""
+    """Visit one post permalink -> author (visible name + profile URL, kept
+    separate from the post permalink), exact timestamp, FULL expanded text,
+    and link buckets with real destinations."""
     rec = {"url": url, "type": "post", "post": True, "name": None,
            "author": None, "author_url": None, "text": None,
-           "timestamp": None, "date": None,
-           "post_permalink": url, "external_links": []}
+           "text_truncated": False, "timestamp": None, "date": None,
+           "date_label": None, "post_permalink": url, "external_links": [],
+           "external_links_truncated": False}
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=45000)
         await dismiss_overlays(page)
         await human_pause(1.8, 3.2)
 
-        # 1) Expand truncated content BEFORE reading anything.
-        await _expand_see_more(page)
+        # 1) Expand truncated content BEFORE reading anything (verified).
+        fully_expanded = await _expand_see_more(page, scope="[role='main']")
+        if fully_expanded:
+            _diag_bump("posts_expanded")
 
-        # 2) Read the real href destinations (not just visible text) - a post
-        #    about something else that merely CONTAINS a Shopify store URL is
-        #    relevant, even when the keyword never appears as plain text.
-        hrefs = await page.eval_on_selector_all(
-            "[role='main'] a[href]",
-            "els => els.map(e => e.href)")
-        hrefs = [h for h in (hrefs or []) if h]
-        buckets = bucket_links(hrefs)
-
-        # 3) Author: prefer a real profile link from the page over the URL slug.
-        author_url = None
-        for p in buckets["profile"]:
-            slug = urlparse(p).path.strip("/").split("/")[0]
-            if slug and slug.lower() not in POST_LINK_SKIP:
-                author_url = p
-                break
-        if author_url is None:
+        # 2) Author: visible name + profile URL (never the post URL itself).
+        try:
+            author = await page.evaluate(AUTHOR_JS)
+            if author:
+                if author.get("url"):
+                    rec["author_url"] = author["url"]
+                if author.get("name"):
+                    rec["author"] = author["name"]
+                    rec["name"] = author["name"]
+        except Exception:
+            pass
+        if rec["author_url"] is None:
             m = re.match(r"^https://(?:www\.)?facebook\.com/([A-Za-z0-9.]+)/", url)
             if m and m.group(1).lower() not in POST_LINK_SKIP:
-                author_url = f"https://www.facebook.com/{m.group(1)}"
-        if author_url:
-            rec["author_url"] = author_url
-            rec["author"] = urlparse(author_url).path.strip("/").split("/")[0]
-            rec["name"] = rec["author"]
+                rec["author_url"] = f"https://www.facebook.com/{m.group(1)}"
+                if rec["author"] is None:
+                    rec["author"] = m.group(1)
+                    rec["name"] = m.group(1)
 
-        # 4) Exact timestamp from data-utime.
+        # 3) Read href + anchor-text pairs from the main column.
+        pairs = await page.eval_on_selector_all(
+            "[role='main'] a[href]",
+            "els => els.map(e => ({href: e.href, text: (e.innerText || '').trim().slice(0, 200)}))")
+        hrefs = [p.get("href") for p in (pairs or []) if p.get("href")]
+        buckets = bucket_links(hrefs)
+
+        # 4) Exact timestamp from data-utime + its human label.
         ts = None
         try:
             times = await page.eval_on_selector_all(
@@ -905,16 +928,41 @@ async def extract_post(page, url):
         if ts:
             rec["timestamp"] = ts
             rec["date"] = datetime.fromtimestamp(ts, tz=LAGOS).strftime("%Y-%m-%d %H:%M")
+            try:
+                labels = await page.eval_on_selector_all(
+                    "[data-utime]",
+                    "els => els.map(e => (e.textContent || '').trim())")
+                for lab in labels or []:
+                    if lab:
+                        rec["date_label"] = lab[:80]
+                        break
+            except Exception:
+                pass
 
-        # 5) Full accessible text.
+        # 5) FULL accessible text (50k cap, flagged - never a silent preview).
         try:
             body = await page.inner_text("[role='main']")
         except Exception:
             body = await page.inner_text("body")
-        snippet = re.sub(r"\s+", " ", body or "").strip()
-        rec["text"] = snippet[:2000]
-        rec["all_hrefs"] = hrefs[:120]
-        rec["external_links"] = buckets["external"][:20]
+        body = re.sub(r"[ \t]+", " ", body or "").strip()
+        if len(body) > TEXT_CAP:
+            rec["text"] = body[:TEXT_CAP]
+            rec["text_truncated"] = True
+        else:
+            rec["text"] = body
+        rec["all_hrefs"] = hrefs[:150]
+        ext = []
+        ext_seen = set()
+        pair_by_href = {p.get("href"): p.get("text", "") for p in (pairs or [])}
+        for l in buckets["external"]:
+            if l in ext_seen:
+                continue
+            ext_seen.add(l)
+            ext.append({"url": l, "text": pair_by_href.get(l, "")})
+            if len(ext) >= EXTERNAL_LINK_CAP:
+                rec["external_links_truncated"] = len(buckets["external"]) > EXTERNAL_LINK_CAP
+                break
+        rec["external_links"] = ext
         rec["related_profiles"] = buckets["profile"][:10]
     except Exception as e:
         rec["error"] = str(e)[:120]
@@ -922,11 +970,10 @@ async def extract_post(page, url):
 
 
 async def scrape_posts(args, out):
-    """Keyword POST search with TWO separate limits:
+    """Keyword POST search. Two separate limits:
        --inspect-max  candidates to open and read (default 200)
        --max          qualifying results to return (default 20)
-    Keeps inspecting candidates until the qualifying count is reached or the
-    inspection limit / Facebook's result feed is exhausted."""
+    Exit code: 0 complete / 2 incomplete (partial results still saved)."""
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
     DIAG["mode"] = "posts"
@@ -934,20 +981,20 @@ async def scrape_posts(args, out):
     if not STATE_FILE.exists() or not state_has_login():
         console.print("[red]No active login session. Run:[/red]")
         console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
-        return
+        return 2
     since = until = None
     if args.posted_since:
         try:
             since = datetime.strptime(args.posted_since, "%Y-%m-%d")
         except ValueError:
             console.print(f"[red]Bad --posted-since '{args.posted_since}' - YYYY-MM-DD.[/red]")
-            return
+            return 2
     if args.posted_until:
         try:
             until = datetime.strptime(args.posted_until, "%Y-%m-%d")
         except ValueError:
             console.print(f"[red]Bad --posted-until '{args.posted_until}' - YYYY-MM-DD.[/red]")
-            return
+            return 2
     if args.active_within is not None:
         since_active = datetime.now() - timedelta(days=args.active_within)
         if since is None or since_active > since:
@@ -957,7 +1004,8 @@ async def scrape_posts(args, out):
     DIAG["inspection_limit"] = inspect_max
 
     async with async_playwright() as p:
-        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
+        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE),
+                                          headless=getattr(args, "headless", False))
         page = await ctx.new_page()
         url = f"https://www.facebook.com/search/posts/?q={quote_plus(args.query)}"
         DIAG["search_url"] = url
@@ -969,12 +1017,17 @@ async def scrape_posts(args, out):
         cur = page.url.lower()
         if any(bit in cur for bit in CHALLENGE_URL_BITS) or not ({"c_user", "xs"} <= cookie_names):
             console.print("[red]Session rejected on the posts search page - re-login:[/red]")
-            console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
-            await page.screenshot(path=str(out / "debug_search.png"), full_page=True)
+            try:
+                await page.screenshot(path=str(out / "debug_posts.png"), full_page=True)
+                (out / "debug_posts.html").write_text(await page.content(), encoding="utf-8")
+            except Exception:
+                pass
+            DIAG["incomplete_reason"] = "session_rejected"
+            DIAG["search_incomplete"] = True
+            _print_diag()
             await browser.close()
-            return
+            return 2
 
-        # ── Establish what the browser actually sees BEFORE extracting ──
         snap = await _page_snapshot(page)
         DIAG["final_url"] = snap["url"]
         DIAG["page_title"] = snap["title"]
@@ -982,14 +1035,10 @@ async def scrape_posts(args, out):
         DIAG["restriction"] = snap["restricted"] or ""
         console.print(f"[dim]final url: {snap['url']}[/dim]")
         console.print(f"[dim]page title: {snap['title']}[/dim]")
-        console.print(f"[dim]body sample: {snap['body_sample'][:120]}[/dim]")
         console.print(f"[dim]containers: {snap['containers']}  anchors: {snap['anchors']}"
-                      + (f"  ⚠️ restriction: {snap['restricted']}" if snap["restricted"] else "") + "[/dim]")
-        if snap["restricted"]:
-            console.print(f"[red]Facebook served a restriction page ({snap['restricted']}) - extraction would be meaningless.[/red]")
+                      + (f"  restriction: {snap['restricted']}" if snap["restricted"] else "") + "[/dim]")
 
-        # ── Do not extract from a half-loaded page: give the result feed up
-        #    to ~20s to render before the first scroll pass. ──
+        # Give the result feed up to ~20s to render before scrolling.
         for _wait in range(10):
             try:
                 _n = await page.eval_on_selector_all(
@@ -1001,72 +1050,77 @@ async def scrape_posts(args, out):
             console.print(f"  waiting for results to load... ({_n} anchors so far)")
             await page.wait_for_timeout(2000)
 
-        # ── Stage 1: collect candidate CARDS (post link + card text + card
-        #    hrefs) by scrolling, until inspect_max candidates or the feed
-        #    stops growing. Cards detected is a DIAGNOSTIC, not a limit. ──
+        # ── Stage 1: collect candidate cards by scrolling; expand "See more"
+        #    in the results column after every pass (verified by text growth),
+        #    so keywords hidden behind truncation ARE matched. ──
         cards, seen = [], set()
+        by_link = {}
         scrolls, stagnant = 0, 0
         while len(cards) < inspect_max and scrolls < 60 and stagnant < 4:
             try:
-                found = await page.evaluate(
-                    """() => {
-                        const main = document.querySelector("[role='main']");
-                        if (!main) return [];
-                        const out = [];
-                        const anchors = main.querySelectorAll("a[href]");
-                        for (const a of anchors) {
-                            const h = a.href || "";
-                            if (!h) continue;
-                            let card = a.closest("[role='article']") || a.parentElement;
-                            for (let i = 0; i < 7 && card && card !== main; i++) {
-                                if ((card.innerText || "").length > 120) break;
-                                card = card.parentElement;
-                            }
-                            const text = card ? (card.innerText || "") : "";
-                            const hrefs = card ? Array.from(card.querySelectorAll("a[href]")).map(x => x.href) : [];
-                            out.push({href: h, text: text.slice(0, 3000), hrefs: hrefs.slice(0, 60)});
-                        }
-                        return out;
-                    }""")
-                added = 0
-                for c in found or []:
-                    h = c.get("href") or ""
-                    if not is_post_link(h) or h in seen:
-                        continue
-                    seen.add(h)
-                    cards.append({"post_link": h, "text": c.get("text", ""),
-                                  "hrefs": c.get("hrefs", [])})
-                    _diag_bump("anchors_extracted", len(c.get("hrefs") or []))
-                    added += 1
-                _diag_bump("result_cards_detected", added)
+                found = await page.evaluate(CARD_COLLECT_JS)
             except Exception:
-                pass
-            # Live counts of what the page actually contains right now.
+                found = []
+            added = 0
+            for c in found or []:
+                h = c.get("post")
+                if not h or not is_post_link(h):
+                    continue
+                if h in by_link:
+                    # Keep the longest text we have seen for this card.
+                    old = by_link[h]
+                    if len(c.get("text", "")) > len(old["text"]):
+                        old["text"] = c["text"]
+                        old["hrefs"] = c["hrefs"]
+                    continue
+                entry = {"post_link": h, "text": c.get("text", ""),
+                         "hrefs": c.get("hrefs", [])}
+                by_link[h] = entry
+                cards.append(entry)
+                added += 1
+                _diag_bump("anchors_extracted", len(c.get("hrefs") or []))
+            _diag_bump("result_cards_detected", added)
+
+            # Expand every visible "See more" in the results column, then
+            # re-collect so expanded text is what we match against.
+            expand_stats = await _expand_see_more(page, scope="[role='main']", max_rounds=3)
+            if expand_stats:
+                try:
+                    found2 = await page.evaluate(CARD_COLLECT_JS)
+                    for c in found2 or []:
+                        h = c.get("post")
+                        if h and h in by_link:
+                            old = by_link[h]
+                            if len(c.get("text", "")) > len(old["text"]):
+                                old["text"] = c["text"]
+                                old["hrefs"] = c["hrefs"]
+                except Exception:
+                    pass
+
             try:
                 DIAG["result_containers"] = await page.eval_on_selector_all(
                     "[role='main'] [role='article']", "els => els.length")
                 DIAG["anchors_total"] = await page.eval_on_selector_all(
                     "[role='main'] a[href]", "els => els.length")
-            except Exception:
-                pass
-            console.print(f"  found {len(cards)} post candidates (scroll {scrolls + 1})"
-                          f"  [containers: {DIAG.get('result_containers', 0)},"
-                          f" anchors: {DIAG.get('anchors_total', 0)}]")
-            # Keep a small sample of raw hrefs so a pattern mismatch is provable
-            # from the diagnostics instead of guessable.
-            try:
                 _h = await page.eval_on_selector_all(
                     "[role='main'] a[href]", "els => els.slice(0, 25).map(e => e.href)")
                 DIAG["sample_hrefs"] = [x for x in (_h or []) if x][:15]
             except Exception:
                 pass
+            console.print(f"  found {len(cards)} post candidates (scroll {scrolls + 1})"
+                          f"  [containers: {DIAG.get('result_containers', 0)},"
+                          f" anchors: {DIAG.get('anchors_total', 0)}]")
             before = len(cards)
             await page.mouse.wheel(0, 3200)
             await human_pause(2, 3.5)
             scrolls += 1
             stagnant = stagnant + 1 if len(cards) == before else 0
+
+        DIAG["post_links_matched"] = len(cards)
+
         if not cards:
-            # Save what Facebook ACTUALLY served, then classify the failure.
+            # Save what Facebook ACTUALLY served at the point of failure,
+            # before the browser closes or navigates away.
             try:
                 await page.screenshot(path=str(out / "debug_posts.png"), full_page=True)
                 (out / "debug_posts.html").write_text(
@@ -1087,69 +1141,58 @@ async def scrape_posts(args, out):
             console.print(f"  visible result containers: {snap['containers']}"
                           f"  anchors: {snap['anchors']}")
             if snap["restricted"]:
-                # Case 4 - Facebook restricted access (login wall / checkpoint / limit)
-                console.print(f"[red]  -> CASE 4: Facebook restricted access"
+                console.print(f"[red]  -> Facebook restricted access"
                               f" ({snap['restricted']}). The search never ran.[/red]")
                 DIAG["incomplete_reason"] = f"restricted:{snap['restricted']}"
             elif snap["containers"] == 0 and snap["anchors"] == 0:
-                # Case 2 - the results region never loaded at all
-                console.print("[red]  -> CASE 2: Facebook did NOT load results"
+                console.print("[red]  -> Facebook did NOT load results"
                               " (empty main region). Page saved to debug_posts.png/html.[/red]")
                 DIAG["incomplete_reason"] = "results_not_loaded"
             elif snap["anchors"] > 0 and snap["containers"] == 0:
-                # Case 3 - links exist but extraction can't see result containers
-                console.print("[yellow]  -> CASE 3: extraction failure - anchors exist"
-                              " but no [role='article'] containers; sample hrefs are in"
-                              " _diag.sample_hrefs.[/yellow]")
+                console.print("[yellow]  -> extraction failure: anchors exist but no"
+                              " result containers; sample hrefs in _diag.sample_hrefs.[/yellow]")
                 DIAG["incomplete_reason"] = "extraction_no_containers"
             elif snap["containers"] > 0:
-                # Results loaded, links exist, but none matched post URL patterns
-                console.print("[yellow]  -> between CASE 1 and 3: results loaded"
+                console.print("[yellow]  -> results loaded"
                               f" ({snap['containers']} containers) but no href matched"
                               " post URL patterns - sample hrefs in _diag.sample_hrefs.[/yellow]")
                 DIAG["incomplete_reason"] = "extraction_no_post_link_match"
             else:
-                # Case 1 - genuinely zero results for this keyword
-                console.print("[yellow]  -> CASE 1: Facebook returned NO results for this"
-                              " keyword. Try a broader query.[/yellow]")
+                console.print("[yellow]  -> Facebook returned NO results for this keyword.[/yellow]")
                 DIAG["incomplete_reason"] = "facebook_exposed_no_results"
-            DIAG["search_incomplete"] = True
-            DIAG["post_links_matched"] = 0
+            DIAG["search_incomplete"] = DIAG["incomplete_reason"] != "facebook_exposed_no_results"
             _print_diag()
             console.print(f"[yellow]Saved: {out / 'debug_posts.png'} and {out / 'debug_posts.html'}[/yellow]")
             await browser.close()
-            return
+            return 2 if DIAG["search_incomplete"] else 0
 
-        DIAG["post_links_matched"] = len(cards)
         await browser.close()
 
         # ── Stage 2: inspect each candidate's CONTENT. Card-level keyword
-        #    pre-match (incl. href destinations) first; the post is opened for
-        #    full text + expansion + exact timestamp when the card can match. ──
+        #    pre-match (expanded text + real href destinations) first; the
+        #    post is opened for full text + verified expansion + timestamp. ──
         console.print(f"[green]Inspecting up to {inspect_max} candidates for '{args.query}'...[/green]")
         qualifying, inspected = [], 0
         s_date = since.date() if since is not None else None
         u_date = until.date() if until is not None else None
 
         async with async_playwright() as p:
-            browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
+            browser, ctx = await _new_context(p, storage_state=str(STATE_FILE),
+                                              headless=getattr(args, "headless", False))
             page = await ctx.new_page()
             for card in cards:
                 if inspected >= inspect_max or len(qualifying) >= max_posts:
                     break
-                # Card pre-match: keyword in card text, or in any card href
-                # (destination URLs count - the keyword need NOT appear as
-                # plain text). Domain keywords also match via subdomains.
                 ev = match_evidence(card["text"], card["hrefs"], args.query)
                 if ev is None:
                     _diag_bump("rejected_no_keyword_match")
-                    continue   # card cannot match -> don't burn a page visit
+                    continue
                 rec = await extract_post(page, card["post_link"])
                 inspected += 1
                 _diag_bump("candidates_inspected")
                 console.print(f"  [{inspected}/{min(len(cards), inspect_max)}] {card['post_link'][:80]}")
-                # Re-match on the FULL expanded post (text + real destinations).
-                full_hrefs = (rec.get("all_hrefs") or []) + (rec.get("external_links") or [])
+                full_hrefs = (rec.get("all_hrefs") or []) + \
+                             [l.get("url") for l in (rec.get("external_links") or [])]
                 full_ev = match_evidence(rec.get("text"), full_hrefs, args.query) or ev
                 if full_ev is None:
                     _diag_bump("rejected_no_keyword_match")
@@ -1164,7 +1207,8 @@ async def scrape_posts(args, out):
                 await human_pause(1.5, 3.0)
             await browser.close()
 
-        # ── Stage 3: dedupe, sort, honest reporting. ──
+        # ── Stage 3: dedupe, sort, honest reporting. Partial results are
+        #    preserved and clearly labeled via _diag.search_incomplete. ──
         seen_post_keys = set()
         uniq = []
         for r in qualifying:
@@ -1189,21 +1233,27 @@ async def scrape_posts(args, out):
         json_path.write_text(json.dumps({"results": uniq, "_diag": DIAG},
                                         indent=2, ensure_ascii=False), encoding="utf-8")
         fields = ["name", "author", "author_url", "url", "post_permalink", "date",
-                  "timestamp", "text", "match_type", "match_evidence",
-                  "external_links", "related_profiles", "error"]
+                  "date_label", "timestamp", "text", "text_truncated", "match_type",
+                  "match_evidence", "external_links", "external_links_truncated",
+                  "related_profiles", "error"]
         with csv_path.open("w", newline="", encoding="utf-8") as f:
             w = csv.DictWriter(f, fieldnames=fields)
             w.writeheader()
             for r in uniq:
                 row = {k: r.get(k, "") for k in fields}
-                row["external_links"] = " | ".join(r.get("external_links") or [])
+                row["external_links"] = " | ".join(
+                    l.get("url", "") for l in (r.get("external_links") or []))
                 row["related_profiles"] = " | ".join(r.get("related_profiles") or [])
                 w.writerow(row)
-        console.print(f"\n[green]Kept {len(uniq)} qualifying posts after inspecting {inspected} candidates (limit {inspect_max}, wanted {max_posts}).[/green]")
-        if len(uniq) < max_posts:
-            console.print(f"[yellow]Search incomplete: {DIAG['incomplete_reason']} - inspected {inspected} candidates, only {len(uniq)} matched. Increase --inspect-max or broaden the keyword/date range.[/yellow]")
+        console.print(f"\n[green]Kept {len(uniq)} qualifying posts after inspecting"
+                      f" {inspected} candidates (limit {inspect_max}, wanted {max_posts}).[/green]")
+        if DIAG["search_incomplete"]:
+            console.print(f"[yellow]Search incomplete: {DIAG['incomplete_reason']} -"
+                          f" returning the {len(uniq)} that qualified (partial, clearly labeled)."
+                          " Increase --inspect-max or broaden the keyword/date range.[/yellow]")
         _print_diag()
         console.print(f"Saved:\n  {json_path}\n  {csv_path}")
+        return 2 if DIAG["search_incomplete"] else 0
 
 
 RESTRICT_PATTERNS = [
@@ -1215,9 +1265,8 @@ RESTRICT_PATTERNS = [
 
 
 async def _page_snapshot(page):
-    """Establish what the browser ACTUALLY sees on the search page:
-    final URL, title, body sample, container/anchor counts, restriction
-    indicators. Nothing here guesses - it reads the live DOM."""
+    """What the browser ACTUALLY sees: final URL, title, body sample,
+    container/anchor counts, restriction indicators. Reads the live DOM."""
     snap = {"url": page.url, "title": "", "body_sample": "", "body_len": 0,
             "containers": 0, "anchors": 0, "restricted": None}
     try:
@@ -1249,11 +1298,9 @@ async def _page_snapshot(page):
 
 
 def _print_diag():
-    """Print the diagnostics block to the console. Unicode-safe on Windows
-    (uses _print_line - never crashes with UnicodeEncodeError)."""
     d = DIAG
     lines = [
-        "──── search diagnostics ────",
+        "---- search diagnostics ----",
         f"mode: {d['mode']}   keyword: {d['keyword']!r}",
         f"search url: {d['search_url']}",
         f"final page url: {d.get('final_url', '')}",
@@ -1268,40 +1315,31 @@ def _print_diag():
         f"anchors extracted: {d['anchors_extracted']}",
         f"urls -> post:{d['post_urls']} profile:{d['profile_urls']} page:{d['page_urls']} "
         f"group:{d['group_urls']} external:{d['external_urls']}",
-        f"see more: found {d['see_more_found']} / expanded {d['see_more_expanded']}",
+        f"see more: found {d['see_more_found']} / clicked {d['see_more_clicked']} / "
+        f"failed {d['see_more_failed']} / expanded {d['see_more_expanded']}",
+        f"posts fully expanded: {d['posts_expanded']}   still truncated: {d['still_truncated']}",
         f"keyword matches: {d['keyword_matches']}   no-match rejects: {d['rejected_no_keyword_match']}",
         f"rejected by filter -> date:{d['rejected_date']} country:{d['rejected_country']} "
         f"age:{d['rejected_age']} activity:{d['rejected_activity']}",
         f"qualifying results returned: {d['qualifying_results']}",
         f"inspection limit reached: {d['inspection_limit_reached']}",
         f"search incomplete: {d['search_incomplete']} ({d['incomplete_reason']})",
-        "────────────────────────────",
+        "----------------------------",
     ]
     for ln in lines:
         _print_line("[dim]" + ln + "[/dim]")
 
 
 async def scrape(args):
-    """PEOPLE / PAGES mode (rewritten with content inspection):
-    candidate result CARDS are read on the search page (text + every href),
-    the keyword is matched against card CONTENT and embedded link
-    destinations (not just the name), and only then is the profile visited
-    for the country / age / activity filters. Two separate limits:
-    --inspect-max candidates vs --max qualifying results."""
+    """PEOPLE / PAGES mode. Exit codes: 0 complete / 2 incomplete."""
     if args.type == "posts":
         return await scrape_posts(args, Path(args.out))
     if not STATE_FILE.exists():
         console.print("[red]No session. Run: python fb_scraper.py login[/red]")
-        console.print("[red]or import browser cookies:[/red]")
-        console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
-        return
+        return 2
     if not state_has_login():
         console.print("[red]fb_state.json has NO active login (missing c_user/xs cookies).[/red]")
-        console.print("[red]It was probably saved mid-verification. Re-run:[/red]")
-        console.print("[red]  python fb_scraper.py login[/red]")
-        console.print("[red]or import cookies from your browser:[/red]")
-        console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
-        return
+        return 2
 
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -1312,7 +1350,8 @@ async def scrape(args):
     DIAG["inspection_limit"] = inspect_max
 
     async with async_playwright() as p:
-        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
+        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE),
+                                          headless=getattr(args, "headless", False))
         page = await ctx.new_page()
 
         search_type = "people" if args.type == "people" else "pages"
@@ -1331,75 +1370,46 @@ async def scrape(args):
 
         cookie_names = {c["name"] for c in await ctx.cookies()}
         logged_in = {"c_user", "xs"} <= cookie_names
-        if any(bit in current_url for bit in CHALLENGE_URL_BITS):
-            console.print("[red]Facebook is asking for verification on this session[/red]")
-            console.print("[red](checkpoint / 2FA / CAPTCHA). Open facebook.com in your[/red]")
-            console.print("[red]normal browser, complete it there (tick 'Save this browser'),[/red]")
-            console.print("[red]then re-export cookies and run:[/red]")
-            console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
-            console.print(f"[yellow]Debug saved to {out}\\debug_search.png[/yellow]")
-            await page.screenshot(path=str(out / "debug_search.png"), full_page=True)
+        if any(bit in current_url for bit in CHALLENGE_URL_BITS) or not logged_in:
+            console.print("[red]Session rejected on the search page (checkpoint or logged out).[/red]")
+            try:
+                await page.screenshot(path=str(out / "debug_search.png"), full_page=True)
+                (out / "debug_search.html").write_text(await page.content(), encoding="utf-8")
+            except Exception:
+                pass
+            DIAG["search_incomplete"] = True
+            DIAG["incomplete_reason"] = "session_rejected"
+            _print_diag()
             await browser.close()
-            return
-        if not logged_in:
-            console.print("[red]Not logged in! (Facebook cleared c_user/xs on the search page)[/red]")
-            console.print("[red]The saved session is dead. Refresh it:[/red]")
-            console.print("[red]  python fb_scraper.py login --cookies cookies.json[/red]")
-            console.print(f"[yellow]Debug saved to {out}\\debug_search.png[/yellow]")
-            await page.screenshot(path=str(out / "debug_search.png"), full_page=True)
-            await browser.close()
-            return
+            return 2
         try:
             await page.wait_for_selector('div[role="main"] a[href]', timeout=15000)
         except Exception:
             pass
         await human_pause(2, 4)
 
-        # ── Stage 1: collect candidate CARDS: profile URL + the card's FULL
-        #    text + every href in the card (public website link, About snippet,
-        #    embedded post links all live here). ──
+        # Stage 1: candidate cards (profile URL + card text + every href).
         card_map, scrolls, stagnant = {}, 0, 0
         while len(card_map) < inspect_max and scrolls < args.max_scrolls and stagnant < 4:
             try:
-                rows = await page.evaluate(
-                    """() => {
-                        const main = document.querySelector("[role='main']");
-                        if (!main) return [];
-                        const out = [];
-                        for (const a of main.querySelectorAll("a[href]")) {
-                            const h = (a.href || "").split("?")[0].replace(/\/$/, "");
-                            const m = h.match(/^https:\/\/(?:www\.)?facebook\.com\/([A-Za-z0-9._-]+)$/);
-                            if (!m) continue;
-                            if (["home","profile","bookmarks","saved","notifications","settings",
-                                 "groups","events","marketplace","watch","gaming","pages","search",
-                                 "help","login","recover","support","campaign","donate","fundraisers",
-                                 "messages","friends","reels","stories","hashtag","policies","privacy",
-                                 "places","jobs","ads","business","about","lite","mobile","logout",
-                                 "confirm","checkpoint","two_step","error"].includes(m[1].toLowerCase()))
-                                continue;
-                            let card = a.closest("[role='article']") || a.parentElement;
-                            for (let i = 0; i < 7 && card && card !== main; i++) {
-                                if ((card.innerText || "").length > 120) break;
-                                card = card.parentElement;
-                            }
-                            const text = card ? (card.innerText || "") : "";
-                            const hrefs = card ? Array.from(card.querySelectorAll("a[href]")).map(x => x.href) : [];
-                            out.push({href: h, text: text.slice(0, 3000), hrefs: hrefs.slice(0, 60)});
-                        }
-                        return out;
-                    }""")
-                added = 0
-                for r in rows or []:
-                    h = r.get("href")
-                    if not h or h in card_map:
-                        continue
-                    card_map[h] = {"url": h, "text": r.get("text", ""),
-                                   "hrefs": r.get("hrefs", [])}
-                    _diag_bump("anchors_extracted", len(r.get("hrefs") or []))
-                    added += 1
-                _diag_bump("result_cards_detected", added)
+                rows = await page.evaluate(CARD_COLLECT_JS)
             except Exception:
-                pass
+                rows = []
+            added = 0
+            for r in rows or []:
+                h = r.get("post") or (r.get("hrefs") or [None])[0]
+                if not h:
+                    continue
+                base = h.split("?")[0].rstrip("/")
+                m = re.match(r"^https://(?:www\.)?facebook\.com/([A-Za-z0-9._-]+)$", base)
+                if not m or m.group(1).lower() in EXCLUDED_SLUGS:
+                    continue
+                if base not in card_map:
+                    card_map[base] = {"url": base, "text": r.get("text", ""),
+                                      "hrefs": r.get("hrefs", [])}
+                    added += 1
+                    _diag_bump("anchors_extracted", len(r.get("hrefs") or []))
+            _diag_bump("result_cards_detected", added)
             console.print(f"  found {len(card_map)} candidate cards (scroll {scrolls + 1})")
             before = len(card_map)
             await page.mouse.wheel(0, 3000)
@@ -1410,12 +1420,15 @@ async def scrape(args):
         if not card_map:
             shot = out / "debug_search.png"
             html_path = out / "debug_search.html"
-            await page.screenshot(path=str(shot), full_page=True)
-            html_path.write_text(await page.content(), encoding="utf-8")
-            console.print(f"[yellow]0 candidate cards found. Saved {shot} and {html_path}[/yellow]")
+            try:
+                await page.screenshot(path=str(shot), full_page=True)
+                html_path.write_text(await page.content(), encoding="utf-8")
+                console.print(f"[yellow]0 candidate cards found. Saved {shot} and {html_path}[/yellow]")
+            except Exception:
+                pass
         await browser.close()
 
-    # ── Stage 2: keyword-match on CARD CONTENT (name is NOT required) ──
+    # Stage 2: keyword-match on CARD CONTENT (name is NOT required).
     matched_cards = []
     for url, card in card_map.items():
         ev = match_evidence(card["text"], card["hrefs"], args.query)
@@ -1426,28 +1439,29 @@ async def scrape(args):
             matched_cards.append(card)
         else:
             _diag_bump("rejected_no_keyword_match")
-    console.print(f"[green]{len(matched_cards)} / {len(card_map)} candidates match '{args.query}' on card content (incl. link destinations).[/green]")
+    console.print(f"[green]{len(matched_cards)} / {len(card_map)} candidates match '{args.query}'"
+                  " on card content (incl. link destinations).[/green]")
     if not matched_cards:
         DIAG["search_incomplete"] = True
         DIAG["incomplete_reason"] = "no_keyword_match_on_any_card"
         _print_diag()
         console.print("[yellow]0 matched. The keyword was not found in any result card's text or links.[/yellow]")
-        return
+        return 2
 
-    # ── Stage 3: visit matched profiles until qualifying count or limit ──
+    # Stage 3: visit matched profiles until qualifying count or limit.
     since = until = None
     if args.posted_since:
         try:
             since = datetime.strptime(args.posted_since, "%Y-%m-%d")
         except ValueError:
             console.print(f"[red]Bad --posted-since date '{args.posted_since}' - use YYYY-MM-DD.[/red]")
-            return
+            return 2
     if args.posted_until:
         try:
             until = datetime.strptime(args.posted_until, "%Y-%m-%d")
         except ValueError:
             console.print(f"[red]Bad --posted-until date '{args.posted_until}' - use YYYY-MM-DD.[/red]")
-            return
+            return 2
     if args.active_within is not None:
         since_active = datetime.now() - timedelta(days=args.active_within)
         if since is None or since_active > since:
@@ -1481,7 +1495,8 @@ async def scrape(args):
 
     results, inspected = [], 0
     async with async_playwright() as p:
-        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE))
+        browser, ctx = await _new_context(p, storage_state=str(STATE_FILE),
+                                          headless=getattr(args, "headless", False))
         page = await ctx.new_page()
         for card in matched_cards:
             if inspected >= inspect_max or len(results) >= max_results:
@@ -1521,53 +1536,45 @@ async def scrape(args):
         for r in results:
             w.writerow({k: r.get(k, "") for k in w.fieldnames})
 
-    if since is not None or until is not None:
-        console.print(f"[dim]Activity window: posts since {since.date() if since else 'any time'}"
-                      f" until {until.date() if until else 'today'}.[/dim]")
-    console.print(f"\n[green]Kept {len(results)} / {inspected} inspected after filters (wanted {max_results}).[/green]")
-    if len(results) < max_results:
-        console.print(f"[yellow]Search incomplete: {DIAG['incomplete_reason']}. Increase --inspect-max or loosen filters.[/yellow]")
+    console.print(f"\n[green]Kept {len(results)} / {inspected} inspected after filters"
+                  f" (wanted {max_results}).[/green]")
+    if DIAG["search_incomplete"]:
+        console.print(f"[yellow]Search incomplete: {DIAG['incomplete_reason']}"
+                      " - partial results returned and clearly labeled.[/yellow]")
     if args.active_within is not None:
-        console.print(f"[dim]{unknown_activity} kept with unknown activity (no dated posts visible).[/dim]")
+        console.print(f"[dim]{unknown_activity} kept with unknown activity.[/dim]")
     _print_diag()
     console.print(f"Saved:\n  {json_path}\n  {csv_path}")
+    return 2 if DIAG["search_incomplete"] else 0
 
 
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd")
 
-    sub.add_parser("doctor", help="check the saved Facebook session (run this first when things fail)")
-    sub.add_parser("verify", help="detailed session check - writes fb_debug/verify.* on any problem")
+    sub.add_parser("doctor", help="check the saved Facebook session")
+    sub.add_parser("verify", help="detailed session check")
 
     l = sub.add_parser("login", help="save your FB session (run once)")
-    l.add_argument("--cookies", help="Cookie-Editor export (facebook.com) to import "
-                                     "instead of logging in manually - use this when the "
-                                     "verification/CAPTCHA page won't load in the automated window")
+    l.add_argument("--cookies", help="Cookie-Editor export to import instead of manual login")
 
     s = sub.add_parser("scrape", help="run a search")
     s.add_argument("--query", required=True)
     s.add_argument("--type", choices=["people", "pages", "posts"], default="pages")
-    s.add_argument("--country", help="ISO code e.g. GB, US, DE (filters by location text)")
-    s.add_argument("--min-age-years", type=int, help="min inferred account age in years")
-    s.add_argument("--active-within", type=int,
-                   help="only keep profiles whose most recent visible post is within N days "
-                        "(unknown activity is kept, tagged)")
-    s.add_argument("--posted-since", help="only keep profiles whose most recent post is on/after "
-                                          "this date, YYYY-MM-DD (unknown activity is kept, tagged)")
-    s.add_argument("--posted-until", help="only keep profiles whose most recent post is on/before "
-                                          "this date, YYYY-MM-DD (unknown activity is kept, tagged)")
+    s.add_argument("--country", help="ISO code e.g. GB, US, DE")
+    s.add_argument("--min-age-years", type=int)
+    s.add_argument("--active-within", type=int)
+    s.add_argument("--posted-since", help="YYYY-MM-DD")
+    s.add_argument("--posted-until", help="YYYY-MM-DD")
     s.add_argument("--max", type=int, default=20, help="QUALIFYING results wanted (default 20)")
     s.add_argument("--inspect-max", type=int, default=200,
-                   help="CANDIDATE result cards to inspect while searching (default 200; "
-                        "the search continues until --max qualifying results are found, "
-                        "this limit is reached, or Facebook stops exposing results)")
+                   help="CANDIDATE cards to inspect while searching (default 200)")
     s.add_argument("--max-scrolls", type=int, default=25)
     s.add_argument("--out", default="./results")
-    s.add_argument("--headless", action="store_true", help="run browser invisibly (NOT recommended "
-                                                           "- headless logins are what get sessions killed)")
+    s.add_argument("--headless", action="store_true")
 
     args = ap.parse_args()
+    rc = 0
     try:
         if args.cmd == "doctor":
             asyncio.run(doctor())
@@ -1576,11 +1583,15 @@ def main():
         elif args.cmd == "login":
             asyncio.run(login(cookies_file=args.cookies))
         elif args.cmd == "scrape":
-            asyncio.run(scrape(args))
+            rc = asyncio.run(scrape(args)) or 0
         else:
             ap.print_help()
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted by user (Ctrl+C). Session files are safe.[/yellow]")
+        rc = 130
+    # Honest exit codes: 0 = complete, 2 = incomplete search (partial results
+    # were still saved), 1 = unexpected crash, 130 = Ctrl+C.
+    sys.exit(rc)
 
 
 if __name__ == "__main__":

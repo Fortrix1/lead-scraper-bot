@@ -50,11 +50,21 @@ def post_card(r, n):
     if r.get("match_type"):
         lines.append(f"   🎯 match: {r['match_type']} -> {str(r.get('match_evidence'))[:120]}")
     if r.get("external_links"):
-        ext = [l for l in r["external_links"]][:4]
+        ext = r["external_links"][:6]
         for l in ext:
-            lines.append(f"   🔗 {l}")
+            if isinstance(l, dict):
+                label = f"{l.get('text')} -> " if l.get("text") else ""
+                lines.append(f"   🔗 {label}{l.get('url')}")
+            else:
+                lines.append(f"   🔗 {l}")
+        if len(r["external_links"]) > 6:
+            lines.append(f"   ✂️ +{len(r['external_links']) - 6} more links in the JSON")
     if r.get("text"):
-        lines.append("   💬 " + str(r["text"])[:220])
+        lines.append("   💬 " + str(r["text"])[:1200])
+        if len(str(r["text"])) > 1200:
+            lines.append(f"   ✂️ preview truncated — full text in the attached JSON")
+    if r.get("date_label"):
+        lines.append(f"   🕒 facebook label: {r['date_label']}")
     if r.get("error"):
         lines.append(f"   ⚠️ {r['error']}")
     return "\n".join(lines)
@@ -248,16 +258,13 @@ def process_job(data):
     print(f"  [fb] scraper exited, rc={proc.returncode}, timed_out={timed_out}")
     if timed_out:
         md.send_telegram(chat_id, "⏱️ Facebook job hit its time limit - sending whatever finished.")
-    elif proc.returncode not in (0, None):
-        # ── FIX: a non-zero scraper exit is a FAILED job, never "finished". ──
-        # Tell the user clearly, then raise so maps_daemon reports the job as
-        # crashed (its catch block prints "job crashed" and notifies Telegram)
-        # instead of printing "job ... finished".
+    elif proc.returncode not in (0, None, 2):
+        # ── A crash (rc 1) is a FAILED job, never "finished". rc 2 means the
+        # search was INCOMPLETE - partial results below are kept and labeled. ──
         tail = "\n".join((scraper_out or "").splitlines()[-12:])
         md.send_telegram(chat_id,
-            f"❌ Facebook search FAILED — the scraper exited with code "
-            f"{proc.returncode}, so the job did NOT complete and any partial "
-            f"output was discarded.\n\n"
+            f"❌ Facebook search FAILED — the scraper crashed (exit code "
+            f"{proc.returncode}), so the job did NOT complete.\n\n"
             f"Last scraper output:\n{tail[-1400:]}\n\n"
             f"Next steps: run `python fb_scraper.py verify` on the daemon PC to "
             f"see exactly what Facebook served (screenshots/HTML land in "
@@ -304,7 +311,9 @@ def process_job(data):
         return
 
     print(f"  [fb] {len(kept)} lead(s) kept - sending to {chat_id}")
-    header = f"📘 Facebook results — {len(kept)} lead(s) ({ftype})"
+    incomplete = bool(diag.get("search_incomplete"))
+    partial_tag = "⚠️ PARTIAL — " if incomplete else ""
+    header = f"📘 {partial_tag}Facebook results — {len(kept)} lead(s) ({ftype})"
     BATCH = 5
     for i in range(0, len(kept), BATCH):
         chunk = kept[i:i + BATCH]
@@ -321,6 +330,6 @@ def process_job(data):
 
     try:
         md.send_telegram_document(chat_id, new_files[-1],
-                                  caption=f"Facebook results — {len(kept)} leads (full JSON incl. diagnostics)")
+                                  caption=(f"Facebook results — {len(kept)} leads{' (PARTIAL: search incomplete, see diagnostics)' if incomplete else ''} (full JSON incl. diagnostics)"))
     except Exception as e:
         print(f"  FB document send failed: {e}")
