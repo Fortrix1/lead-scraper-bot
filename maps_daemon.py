@@ -40,6 +40,27 @@ from urllib.parse import quote_plus, urlparse
 
 import requests
 
+# ------------------------------------------------------------------
+# Environment (.env) loading — LOCAL WINDOWS FIX
+# ------------------------------------------------------------------
+def _load_dotenv_files():
+    """Load .env from the project root (the folder holding THIS file) and, as
+    a fallback, its parent — never from the unpredictable current working
+    directory (double-clicking a .bat from Explorer used to start the daemon
+    in C:\\Windows\\System32, so the .env next to the script was never found).
+    Real environment variables always win (override=False), so GitHub Actions
+    secrets and Vercel env vars are never clobbered."""
+    try:
+        from dotenv import load_dotenv
+    except ImportError:
+        return False
+    root = Path(__file__).resolve().parent
+    load_dotenv(root / ".env", override=False)
+    load_dotenv(root.parent / ".env", override=False)
+    return True
+
+_DOTENV_AVAILABLE = _load_dotenv_files()
+
 BASE_DIR = Path(__file__).resolve().parent
 
 REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
@@ -1338,10 +1359,70 @@ def _pop_next_job():
     return d
 
 
+def self_check():
+    """`python maps_daemon.py --check` — validates the local setup without
+    starting the daemon. Returns True when everything needed is present."""
+    ok = True
+    print("[1/4] .env loader ......... " +
+          ("OK (python-dotenv installed, .env readable)"
+           if _DOTENV_AVAILABLE else
+           "python-dotenv NOT installed — .env files are unreadable. Fix: pip install python-dotenv"))
+    if not _DOTENV_AVAILABLE:
+        ok = False
+
+    missing = [v for v in ("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN")
+               if not os.environ.get(v)]
+    if missing:
+        ok = False
+        print("[2/4] Redis variables ..... MISSING: " + ", ".join(missing))
+        print("      Fix: copy .env.example to .env in the project folder and")
+        print("      paste the values from your Upstash console (Redis -> REST API).")
+        print("      On GitHub Actions the same names come from repo Secrets.")
+    else:
+        print("[2/4] Redis variables ..... present")
+        try:
+            r = requests.post(REDIS_URL, headers={"Authorization": f"Bearer {REDIS_TOKEN}"},
+                              json=["PING"], timeout=15)
+            pong = r.json().get("result")
+            if str(pong).upper() == "PONG":
+                print("[3/4] Redis connection .. OK (PONG)")
+            else:
+                ok = False
+                print(f"[3/4] Redis connection .. FAILED: {r.json().get('error') or r.status_code}")
+                print("      Check the URL/token in .env (authentication failure is")
+                print("      reported here, never as 'missing variables').")
+        except Exception as e:
+            ok = False
+            print(f"[3/4] Redis connection .. FAILED: {str(e)[:120]} (network error)")
+
+    fb_state = BASE_DIR / "fb_state.json"
+    gm_cookies = Path(GM_COOKIES_PATH)
+    print(f"[4/4] Session files ....... fb_state.json {'found' if fb_state.exists() else '(absent — FB jobs will wait for a logged-in PC)'} · "
+          f"gm_cookies.json {'found' if gm_cookies.exists() else '(absent — Maps scrapes logged-out)'}")
+    try:
+        import playwright  # noqa: F401
+    except ImportError:
+        ok = False
+        print("      playwright NOT installed — Fix: pip install -r requirements.txt && playwright install chromium")
+    print()
+    print("SETUP OK — ready to run." if ok else "SETUP INCOMPLETE — fix the items above, then re-run --check.")
+    return ok
+
+
 def main():
     global RUN_DEADLINE
+    if len(sys.argv) > 1 and sys.argv[1] in ("--check", "check"):
+        sys.exit(0 if self_check() else 1)
     if not REDIS_URL or not REDIS_TOKEN:
-        print("UPSTASH_REDIS_REST_URL / UPSTASH_REDIS_REST_TOKEN missing")
+        missing = [v for v in ("UPSTASH_REDIS_REST_URL", "UPSTASH_REDIS_REST_TOKEN")
+                   if not os.environ.get(v)]
+        print("Missing required environment variables: " + ", ".join(missing))
+        print("Fix: copy .env.example to .env in the project folder "
+              r"(C:\Users\HP\Desktop\lead-scraper-bot) and fill in the values "
+              "from your Upstash console. Or run: python maps_daemon.py --check")
+        if not _DOTENV_AVAILABLE:
+            print("Note: python-dotenv is not installed — .env cannot be read. "
+                  "Run: pip install python-dotenv")
         sys.exit(1)
     if not verify_bot_token():
         print("Refusing to run: with a bad token every scraped result would be "

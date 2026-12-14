@@ -47,6 +47,7 @@ FIXES vs the old version:
 import argparse, asyncio, csv, json, random, re, sys, time
 from urllib.parse import quote_plus
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from playwright.async_api import async_playwright
 from rich.console import Console
@@ -99,6 +100,11 @@ CONSENT_BUTTONS = [
 MONTHS = ["January", "February", "March", "April", "May", "June", "July",
           "August", "September", "October", "November", "December"]
 MONTH_INDEX = {m.lower(): i + 1 for i, m in enumerate(MONTHS)}
+
+# All user-facing dates and all selected-range boundaries are interpreted
+# in Africa/Lagos (per spec). data-utime timestamps are converted into this
+# zone before any comparison.
+LAGOS = ZoneInfo("Africa/Lagos")
 
 CHALLENGE_URL_BITS = ("checkpoint", "two_step_verification", "confirm", "challenge", "devices")
 
@@ -307,44 +313,91 @@ def year_from_text(txt):
 def age_from_year(y):
     return datetime.now().year - y if y else None
 
-def last_post_days_ago(text):
+def _consider_earlier(best, cand):
+    """Keep the smallest (most recent) candidate timestamp."""
+    if cand is None:
+        return best
+    if best is None or cand < best:
+        return cand
+    return best
+
+
+def latest_post_ts(text, now=None):
+    """Best-effort timestamp of the MOST RECENT visible post, as an AWARE
+    datetime in Africa/Lagos, or None when nothing date-like is visible.
+
+    Only the relative/absolute labels Facebook prints next to posts are
+    used ("just now", "Yesterday", "5h", "3 days", "March 14",
+    "November 3, 2026 at 14:32") — never arbitrary years scraped from the
+    whole page text."""
     if not text:
         return None
-    now = datetime.now()
+    now = (now or datetime.now(LAGOS)).astimezone(LAGOS)
     best = None
-    def consider(days):
-        nonlocal best
-        if days is not None and days >= 0 and (best is None or days < best):
-            best = float(days)
     low = " " + text.lower() + " "
     if re.search(r"\bjust now\b", low):
-        consider(0)
+        best = _consider_earlier(best, now)
     if re.search(r"\byesterday\b", low):
-        consider(1)
-    for m in re.finditer(r"\b(\d{1,2})\s*(?:h|hr|hrs|hours)\b", low):
+        best = _consider_earlier(best, now - timedelta(days=1))
+    for m in re.finditer(r"\b(\d{1,2})\s*(?:h|hr|hrs|hours?)\b", low):
         h = int(m.group(1))
         if 0 < h <= 72:
-            consider(h / 24.0)
-    for m in re.finditer(r"\b(\d{1,3})\s*(?:d|days?)\b", low):
-        d = int(m.group(1))
-        if 1 <= d <= 365:
-            consider(float(d))
+            best = _consider_earlier(best, now - timedelta(hours=h))
+    for m in re.finditer(r"\b(\d{1,3})\s*(d|days?|w|weeks?)\b", low):
+        n = int(m.group(1))
+        unit = m.group(2)
+        days = n * 7 if unit.startswith("w") else n
+        if 1 <= days <= 730:
+            best = _consider_earlier(best, now - timedelta(days=days))
     for m in re.finditer(r"\b(january|february|march|april|may|june|july|august|"
-                         r"september|october|november|december)\s+(\d{1,2})\b"
-                         r"(?:\s*,?\s*(\d{4}))?", low):
+                         r"september|october|november|december)\s+(\d{1,2})"
+                         r"(?:\s*,?\s*(\d{4}))?(?:\s+at\s+(\d{1,2}):(\d{2}))?", low):
         mon = MONTH_INDEX.get(m.group(1))
         day = int(m.group(2))
         year = int(m.group(3)) if m.group(3) else now.year
         if not mon:
             continue
         try:
-            d = datetime(year, mon, day)
+            hh = int(m.group(4) or 0)
+            mm = int(m.group(5) or 0)
+            d = datetime(year, mon, day, hh, mm, tzinfo=LAGOS)
             if d > now and not m.group(3):
-                d = datetime(year - 1, mon, day)
-            consider(max(0, (now - d).days))
+                d = datetime(year - 1, mon, day, hh, mm, tzinfo=LAGOS)
+            if d <= now:
+                best = _consider_earlier(best, d)
         except ValueError:
             pass
     return best
+
+
+def post_in_range(ts, start_date, end_date):
+    """Inclusive selected-range test, Africa/Lagos boundaries:
+    start_date <= post < day_after_end. `ts` = Unix seconds from data-utime.
+    A post with no verified timestamp is NOT a verified match when a range
+    is selected (spec: exclude unverified dates from verified matches)."""
+    if start_date is None and end_date is None:
+        return True
+    if not ts:
+        return False
+    ts_lagos = datetime.fromtimestamp(ts, tz=LAGOS)
+    if start_date is not None and \
+            ts_lagos < datetime.combine(start_date, datetime.min.time(), tzinfo=LAGOS):
+        return False
+    if end_date is not None and \
+            ts_lagos >= datetime.combine(end_date + timedelta(days=1),
+                                         datetime.min.time(), tzinfo=LAGOS):
+        return False
+    return True
+
+
+def last_post_days_ago(text):
+    """Back-compat shim: whole days between the latest visible post and now."""
+    ts = latest_post_ts(text)
+    if ts is None:
+        return None
+    delta = datetime.now(LAGOS) - ts
+    return max(0.0, delta.total_seconds() / 86400.0)
+
 
 async def human_pause(a=1.5, b=4.0):
     await asyncio.sleep(random.uniform(a, b))
@@ -496,10 +549,12 @@ async def extract_profile(page, url, kind):
 
         body = await page.inner_text("body")
 
-        ago = last_post_days_ago(body)
-        if ago is not None:
+        post_ts = latest_post_ts(body)
+        if post_ts is not None:
+            ago = (datetime.now(LAGOS) - post_ts).total_seconds() / 86400.0
             rec["last_post_days_ago"] = round(ago, 1)
-            rec["last_post_date"] = (datetime.now() - timedelta(days=ago)).strftime("%Y-%m-%d")
+            rec["last_post_date"] = post_ts.strftime("%Y-%m-%d")
+            rec["last_post_source"] = "visible post labels"
 
         await page.goto(url.rstrip("/") + "/about", wait_until="domcontentloaded", timeout=45000)
         await dismiss_overlays(page)
@@ -535,19 +590,31 @@ async def extract_profile(page, url, kind):
                 rec["earliest_year"] = y
                 rec["inferred_age_years"] = age_from_year(y)
         else:
-            m = re.search(r"Joined\s+(?:Facebook\s+)?([A-Z][a-z]+ \d{1,2}, (19|20)\d{2})",
-                          rec.get("joined") or "")
-            if m:
-                y = year_from_text(m.group(1))
+            # Account age must come from the REAL "Joined Facebook" date shown in
+            # About — never from arbitrary years elsewhere on the page.
+            joined_src = rec.get("joined") or ""
+            y = None
+            m = re.search(r"([A-Z][a-z]+)\s+(\d{1,2}),\s*((?:19|20)\d{2})", joined_src)
+            if m and MONTH_INDEX.get(m.group(1).lower()):
+                try:
+                    mon = MONTH_INDEX[m.group(1).lower()]
+                    y = int(m.group(3))
+                    rec["joined_date"] = f"{y:04d}-{mon:02d}-{int(m.group(2)):02d}"
+                except ValueError:
+                    y = None
+            if y is None:
+                m = re.search(r"\b([A-Z][a-z]+)\s+((?:19|20)\d{2})\b", joined_src)
+                if m and MONTH_INDEX.get(m.group(1).lower()):
+                    mon = MONTH_INDEX[m.group(1).lower()]
+                    y = int(m.group(2))
+                    rec["joined_date"] = f"{y:04d}-{mon:02d}"
+            if y:
                 rec["earliest_year"] = y
                 rec["inferred_age_years"] = age_from_year(y)
+                rec["joined_source"] = "About: Joined Facebook"
             else:
-                years = [int(y) for y in re.findall(r"\b(19\d{2}|20\d{2})\b", body + "\n" + about)
-                         if 2004 <= int(y) <= datetime.now().year]
-                if years:
-                    ey = min(years)
-                    rec["earliest_year"] = ey
-                    rec["inferred_age_years"] = age_from_year(ey)
+                # Unknown stays unknown — it must never count as a verified match.
+                rec["joined_source"] = "unknown"
     except Exception as e:
         rec["error"] = str(e)[:120]
     return rec
@@ -632,7 +699,7 @@ async def extract_post(page, url):
                 pass
         if ts:
             rec["timestamp"] = ts
-            rec["date"] = datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M")
+            rec["date"] = datetime.fromtimestamp(ts, tz=LAGOS).strftime("%Y-%m-%d %H:%M")
         try:
             body = await page.inner_text("body")
             snippet = re.sub(r"\s+", " ", body or "").strip()
@@ -722,20 +789,20 @@ async def scrape_posts(args, out):
             await human_pause(1.5, 3.0)
         await browser.close()
 
-    kept = []
+    # De-duplicate by post URL first, then by (author, exact timestamp).
+    seen_post_keys = set()
+    uniq = []
     for r in results:
-        if since is None and until is None:
-            kept.append(r)
+        k = r.get("url") or f"{r.get('author')}|{r.get('timestamp')}"
+        if k in seen_post_keys:
             continue
-        if not r.get("timestamp"):
-            kept.append(r)          # undated posts kept, like undated profiles
-            continue
-        d = datetime.fromtimestamp(r["timestamp"])
-        if since is not None and d < since:
-            continue
-        if until is not None and d > until + timedelta(days=1):
-            continue
-        kept.append(r)
+        seen_post_keys.add(k)
+        uniq.append(r)
+
+    s_date = since.date() if since is not None else None
+    u_date = until.date() if until is not None else None
+    kept = [r for r in uniq if post_in_range(r.get("timestamp"), s_date, u_date)]
+    kept.sort(key=lambda r: (r.get("timestamp") or 0), reverse=True)   # newest first
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     json_path = out / f"results_{stamp}.json"
