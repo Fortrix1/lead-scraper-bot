@@ -468,6 +468,15 @@ async def _new_context(p, storage_state=None, headless=False):
         storage_state=storage_state,
     )
     await ctx.add_init_script(STEALTH_INIT)
+    # v16.1 FIX: cap EVERY locator auto-wait (inner_text, locator.evaluate,
+    # click...) at 15s. These calls previously had NO timeout, so a page
+    # without the expected elements (e.g. Facebook's login wall on a fresh
+    # tab) hung the whole scrape forever instead of raising a catchable
+    # TimeoutError.
+    try:
+        await ctx.set_default_timeout(15000)
+    except Exception:
+        pass
     return browser, ctx
 
 
@@ -1069,7 +1078,11 @@ async def _expand_see_more_in_scope(scope, max_rounds=4):
         stats["clicked"] += clicked
         if not clicked:
             break
-        await asyncio.sleep(700)
+        # 0.7 SECONDS — asyncio.sleep() takes SECONDS, not milliseconds.
+        # The old `sleep(700)` froze the run for ~11.6 minutes per clicked
+        # 'See more', which is exactly why the scrape stalled after the
+        # first cards were discovered and never scrolled again.
+        await asyncio.sleep(0.7)
         try:
             new = len(await scope.inner_text() or "")
         except Exception:
@@ -1522,9 +1535,19 @@ async def _open_via_timestamp_click(page, ctx, sid):
     except Exception:
         return None
     finally:
+        # v16.1 FIX: ALWAYS restore the search page when the click navigated the
+        # main tab away. The old code skipped go_back exactly when the landing
+        # URL was post-shaped, stranding the run on the post page so the next
+        # collection cycle harvested the post instead of the search results.
         try:
-            if page.url != before and not is_post_link(page.url):
-                await page.go_back(wait_until="domcontentloaded", timeout=15000)
+            if page.url != before:
+                try:
+                    await page.go_back(wait_until="domcontentloaded", timeout=15000)
+                except Exception:
+                    try:
+                        await page.goto(before, wait_until="domcontentloaded", timeout=30000)
+                    except Exception:
+                        pass
                 await asyncio.sleep(0.8)
         except Exception:
             pass
