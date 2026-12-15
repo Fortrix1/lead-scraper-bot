@@ -1,10 +1,13 @@
 # [NEW] Never commit these — this repo is public.
 # Secrets belong in GitHub Secrets (Actions) or your local environment
-# variables, never in the code itself.
+0# variables, never in the code itself.
 
 gm_cookies.json
 _env
 .env
+# Local scraper results and debug files
+fb_results/
+results/
 *.env
 
 # Local scraper output — don't publish the leads you've collected
