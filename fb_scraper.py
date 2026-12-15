@@ -118,7 +118,7 @@ Activity filters (all keep profiles whose posts can't be dated, tagged):
                            the stricter of the two wins)
   --posted-until DATE      most recent post on/before YYYY-MM-DD
 """
-import argparse, asyncio, csv, hashlib, json, random, re, sys, time
+import argparse, asyncio, csv, hashlib, json, os, random, re, sys, time
 import html as htmlmod
 from difflib import SequenceMatcher
 from urllib.parse import quote_plus, urlparse, parse_qs, unquote
@@ -399,7 +399,9 @@ def _norm_text(s):
 # ------------------------------------------------------------------
 # Session helpers (unchanged)
 # ------------------------------------------------------------------
-def session_cookie_names(state_path=STATE_FILE):
+def session_cookie_names(state_path=None):
+    if state_path is None:
+        state_path = STATE_FILE
     try:
         data = json.loads(Path(state_path).read_text(encoding="utf-8"))
     except Exception:
@@ -407,7 +409,9 @@ def session_cookie_names(state_path=STATE_FILE):
     return {c.get("name") for c in data.get("cookies", []) if isinstance(c, dict)}
 
 
-def state_has_login(state_path=STATE_FILE):
+def state_has_login(state_path=None):
+    if state_path is None:
+        state_path = STATE_FILE
     return {"c_user", "xs"} <= session_cookie_names(state_path)
 
 
@@ -1006,16 +1010,47 @@ AUTHOR_JS = r"""() => {
     return {url: null, name: null};
 }"""
 
-SEE_MORE_SEL = "text=/^see more$/i"
+# JavaScript: find the REAL "See more" controls inside ONE element scope and
+# click them. A single evaluate is used instead of Playwright text= selectors
+# because a regex text scan over Facebook's huge DOM stalled the old expander
+# for many seconds PER CARD - that stall is what made long runs look frozen.
+SEE_MORE_CLICK_JS = r"""(scope) => {
+    if (!scope) return { found: 0, clicked: 0 };
+    const els = Array.from(scope.querySelectorAll('a, span, div[role="button"], button'));
+    const targets = [];
+    for (const el of els) {
+        const t = (el.innerText || '').trim();
+        if (!/^see more$/i.test(t)) continue;
+        // keep only the innermost node carrying the label
+        const childSame = Array.from(el.children).some(
+            c => (c.innerText || '').trim().toLowerCase() === t.toLowerCase());
+        if (childSame) continue;
+        targets.push(el);
+    }
+    let clicked = 0;
+    for (const el of targets.slice(0, 6)) {
+        try { el.click(); clicked++; } catch (e) {}
+    }
+    return { found: targets.length, clicked };
+}"""
+
+SEE_MORE_LEFT_JS = r"""(scope) => {
+    if (!scope) return false;
+    const els = scope.querySelectorAll('a, span, div[role="button"], button');
+    for (const el of els) {
+        if (/^see more$/i.test((el.innerText || '').trim())) return true;
+    }
+    return false;
+}"""
 
 
 async def _expand_see_more_in_scope(scope, max_rounds=4):
     """Click the REAL "See more" controls inside ONE element scope ONLY (a
     single post card or the opened post container - never page chrome or the
     whole page), VERIFY each expansion by measuring THAT scope's own text
-    growth, and repeat while it keeps growing. A click only counts as an
-    expansion when this scope's text actually grew - unrelated page text
-    growth is never counted as a successful post expansion."""
+    growth, and repeat while it keeps growing. All control discovery + clicks
+    happen in ONE in-page JS evaluate per round (fast); a click only counts
+    as an expansion when this scope's text actually grew."""
     stats = {"found": 0, "clicked": 0, "failed": 0, "expanded": 0}
     try:
         prev = len(await scope.inner_text() or "")
@@ -1023,28 +1058,18 @@ async def _expand_see_more_in_scope(scope, max_rounds=4):
         prev = 0
     for _ in range(max_rounds):
         try:
-            controls = scope.locator(SEE_MORE_SEL)
-            n = await controls.count()
+            if await scope.count() == 0:
+                break
+            r = await scope.evaluate(SEE_MORE_CLICK_JS) or {}
         except Exception:
             break
-        if n == 0:
-            break
-        stats["found"] += n
-        clicked = False
-        for i in range(min(n, 5)):
-            try:
-                c = controls.nth(i)
-                if not await c.is_visible(timeout=600):
-                    continue
-                await c.click(timeout=1500)
-                stats["clicked"] += 1
-                clicked = True
-                await asyncio.sleep(400)
-            except Exception:
-                stats["failed"] += 1
+        found = int(r.get("found") or 0)
+        clicked = int(r.get("clicked") or 0)
+        stats["found"] += found
+        stats["clicked"] += clicked
         if not clicked:
             break
-        await asyncio.sleep(800)
+        await asyncio.sleep(700)
         try:
             new = len(await scope.inner_text() or "")
         except Exception:
@@ -1055,11 +1080,10 @@ async def _expand_see_more_in_scope(scope, max_rounds=4):
         else:
             break
     try:
-        stats["still_truncated"] = await scope.locator(SEE_MORE_SEL).count() > 0
+        stats["still_truncated"] = bool(await scope.evaluate(SEE_MORE_LEFT_JS))
     except Exception:
         stats["still_truncated"] = False
     return stats
-
 
 REPORT_LINK_CAP = 200
 
@@ -1442,14 +1466,21 @@ async def _timestamp_permalink(page, sid):
     return href if is_post_link(href) else None
 
 
-async def _open_via_timestamp_click(page, sid):
+async def _open_via_timestamp_click(page, ctx, sid):
     """Last-resort, still verified: click the card's timestamp control (the
-    only post-specific interactive element in the card) and read the URL the
-    browser lands on. The result is used ONLY when that URL verifies as a
-    post-shaped permalink; anything else is discarded and we navigate back."""
+    only post-specific interactive element in the card). Facebook answers that
+    click in TWO ways depending on the surface: same-tab navigation OR opening
+    the post in a NEW TAB (target=_blank) - the "two tabs" symptom. Handle
+    BOTH: take the landing URL from whichever happened, keep it ONLY when it
+    verifies as a post-shaped permalink, and close every tab the click opened.
+    Arbitrary links / author profiles / external URLs are never opened."""
     if not sid:
         return None
     before = page.url
+    try:
+        before_pages = list(ctx.pages)
+    except Exception:
+        before_pages = [page]
     try:
         clicked = bool(await page.evaluate(
             "(sid) => { const c = document.querySelector(`[data-fbsid='${sid}']`);"
@@ -1458,16 +1489,41 @@ async def _open_via_timestamp_click(page, sid):
             " if (!a) return false; a.click(); return true; }", sid))
         if not clicked:
             return None
-        await asyncio.sleep(2.5)
-        url = page.url
-        if url != before and is_post_link(url):
-            return url
+        # Watch BOTH outcomes for up to ~4s: same-tab navigation, or a popup tab.
+        for _ in range(16):
+            await asyncio.sleep(0.25)
+            try:
+                if page.url != before and is_post_link(page.url):
+                    return page.url
+            except Exception:
+                pass
+            popup_url = None
+            try:
+                for p in list(ctx.pages):
+                    if p is page or p in before_pages:
+                        continue
+                    try:
+                        u = p.url
+                    except Exception:
+                        continue
+                    if not u or u == "about:blank":
+                        continue
+                    if is_post_link(u):
+                        popup_url = u
+                    try:
+                        await p.close()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+            if popup_url:
+                return popup_url
         return None
     except Exception:
         return None
     finally:
         try:
-            if page.url != before:
+            if page.url != before and not is_post_link(page.url):
                 await page.go_back(wait_until="domcontentloaded", timeout=15000)
                 await asyncio.sleep(0.8)
         except Exception:
@@ -1519,15 +1575,19 @@ async def scrape_posts(args, out):
        Candidates are processed as they are discovered:
        identify -> per-card See More expansion -> resolve a VERIFIED permalink
        (card post link, else the timestamp anchor, else a verified timestamp
-       click) -> OPEN the post -> full post extraction -> keyword match
-       against the COMPLETE evidence -> date verification -> qualifying.
+       click that handles Facebook's same-tab AND new-tab navigation) -> OPEN
+       the post -> full post extraction -> keyword match against the COMPLETE
+       evidence -> date verification -> qualifying.
        Cards that cannot be opened become UNVERIFIED PARTIALS: saved and
        labeled, but NEVER counted toward --max and NEVER able to trigger
        requested_count_reached. --max N provably means N fully opened, fully
        verified posts. --inspect-max stays a SAFETY limit on opened
-       candidates, never the goal. Only NEWLY DISCOVERED UNIQUE candidates
-       count as feed progress: a See More click must never reset the
-       stagnation counter.
+       candidates, never the goal. --max-scrolls is honored (it used to be
+       ignored here). A wall-clock budget (FB_SCRAPE_MAX_SECONDS, default
+       1500s) guarantees the run can never hang forever: on expiry it returns
+       what it has, labeled INCOMPLETE (time_budget). If Facebook blanks the
+       search tab mid-scroll, the page is reloaded once instead of being
+       misclassified as "results not loaded".
        Exit code: 0 complete / 2 incomplete (results still saved)."""
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -1560,6 +1620,15 @@ async def scrape_posts(args, out):
     s_date = since.date() if since is not None else None
     u_date = until.date() if until is not None else None
     date_filter_active = (s_date is not None or u_date is not None)
+    # --max-scrolls was previously IGNORED in posts mode (a hardcoded 80 was
+    # used). Honor it now, and add a hard wall-clock budget so a stuck page
+    # can never make the run spin forever.
+    max_scrolls = min(max(int(getattr(args, "max_scrolls", 25) or 25), 1), 150)
+    try:
+        budget = int(os.environ.get("FB_SCRAPE_MAX_SECONDS", "1500"))
+    except Exception:
+        budget = 1500
+    deadline = time.time() + max(budget, 120)
 
     browser = None
     try:
@@ -1619,15 +1688,9 @@ async def scrape_posts(args, out):
             stagnant = 0
             feed_exhausted = False
             processed = set()
-            tab = await ctx.new_page()
+            tab = None           # created lazily on the first verified open (no idle second tab)
 
-            while (len(qualifying) < max_posts and inspected < inspect_max
-                   and scrolls < 80 and stagnant < 4 and not feed_exhausted):
-                try:
-                    found = await page.evaluate(CARD_COLLECT_JS) or []
-                except Exception:
-                    found = []
-
+            def _merge_cards(found):
                 added = 0
                 for c in found:
                     ident = c.get("identity")
@@ -1657,6 +1720,19 @@ async def scrape_posts(args, out):
                         order.append(ident)
                         added += 1
                 _diag_bump("result_cards_detected", added)
+                return added
+
+            async def _collect():
+                try:
+                    found = await page.evaluate(CARD_COLLECT_JS) or []
+                except Exception:
+                    found = []
+                return _merge_cards(found)
+
+            while (len(qualifying) < max_posts and inspected < inspect_max
+                   and scrolls < max_scrolls and stagnant < 4
+                   and not feed_exhausted and time.time() < deadline):
+                added = await _collect()
                 # Only NEWLY DISCOVERED UNIQUE candidates count as feed progress.
                 # A See More click must NEVER reset the stagnation counter.
                 stagnant = 0 if added else stagnant + 1
@@ -1665,10 +1741,14 @@ async def scrape_posts(args, out):
                 for ident in list(order):
                     if len(qualifying) >= max_posts or inspected >= inspect_max:
                         break
+                    if time.time() >= deadline:
+                        console.print("  [yellow]time budget reached - stopping the search here.[/yellow]")
+                        break
                     if ident in processed:
                         continue
                     processed.add(ident)
                     card = cards[ident]
+                    console.print(f"  [dim]card: {ident[:52]}[/dim]")
 
                     # 1) Expand THIS card's own See More controls only, and
                     #    count an expansion only when THIS card's text grows.
@@ -1696,9 +1776,9 @@ async def scrape_posts(args, out):
                     #    a) post-shaped link collected with the card
                     #    b) the card's own TIMESTAMP ANCHOR href
                     #    c) click the timestamp control; use the landing URL
-                    #       only when it verifies as post-shaped
-                    #    Arbitrary links / author profiles / external URLs are
-                    #    NEVER opened as posts.
+                    #       (same tab OR popup tab) only when it verifies as
+                    #       post-shaped. Arbitrary links / author profiles /
+                    #       external URLs are NEVER opened as posts.
                     post_url = card.get("post")
                     if not post_url:
                         ts_href = card.get("ts_href")
@@ -1707,12 +1787,14 @@ async def scrape_posts(args, out):
                         if ts_href and is_post_link(ts_href):
                             post_url = ts_href
                     if not post_url and sid and (card.get("ts") or card.get("ts_label")):
-                        clicked_url = await _open_via_timestamp_click(page, sid)
+                        clicked_url = await _open_via_timestamp_click(page, ctx, sid)
                         if clicked_url:
                             post_url = clicked_url
                             console.print(f"  [dim]permalink recovered via timestamp click: {clicked_url[:80]}[/dim]")
 
                     if post_url:
+                        if tab is None:
+                            tab = await ctx.new_page()
                         rec = await extract_post(tab, post_url)
                         inspected += 1
                         _diag_bump("candidates_inspected")
@@ -1784,6 +1866,21 @@ async def scrape_posts(args, out):
                     DIAG["sample_hrefs"] = [x for x in (_h or []) if x][:15]
                 except Exception:
                     pass
+                # ── Blank-tab guard: Facebook occasionally blanks the search tab
+                #    mid-scroll (their log showed "empty main region" after 40
+                #    good scrolls). Reload it ONCE and keep going instead of
+                #    misclassifying a working search as "results not loaded".
+                if (len(body_now or "") < 50
+                        and int(DIAG.get("anchors_total") or 0) < 5
+                        and scrolls < max_scrolls - 1
+                        and not feed_exhausted):
+                    console.print("  [yellow]results page went blank - reloading it...[/yellow]")
+                    try:
+                        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                        await dismiss_overlays(page)
+                        await page.wait_for_timeout(4000)
+                    except Exception:
+                        pass
                 console.print(f"  scroll {scrolls + 1}: {len(cards)} unique candidates,"
                               f" {len(qualifying)}/{max_posts} verified qualifying,"
                               f" {len(partials)} partials, {inspected} opened"
@@ -1797,6 +1894,21 @@ async def scrape_posts(args, out):
             DIAG["feed_exhausted"] = feed_exhausted
             DIAG["unique_candidates"] = len(cards)
             DIAG["post_links_matched"] = sum(1 for c in cards.values() if c.get("post"))
+
+            if not cards:
+                # Facebook's virtualized search sometimes serves an empty shell
+                # on first load. Two honest reloads before declaring failure.
+                for _retry in range(1, 3):
+                    console.print(f"  [yellow]0 cards collected - reloading the search page"
+                                  f" (attempt {_retry}/2)...[/yellow]")
+                    try:
+                        await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                        await dismiss_overlays(page)
+                        await human_pause(3, 5)
+                    except Exception:
+                        break
+                    if await _collect():
+                        break
 
             if not cards:
                 try:
@@ -1891,6 +2003,11 @@ async def scrape_posts(args, out):
         DIAG["search_incomplete"] = True
         DIAG["incomplete_reason"] = "inspection_limit_reached"
         DIAG["stop_reason"] = "inspection_limit_reached"
+    elif time.time() >= deadline:
+        # Wall-clock budget spent - never hang forever; partials are labeled.
+        DIAG["search_incomplete"] = True
+        DIAG["incomplete_reason"] = "time_budget"
+        DIAG["stop_reason"] = "time_budget"
     elif feed_exhausted:
         DIAG["search_incomplete"] = False
         DIAG["incomplete_reason"] = ""

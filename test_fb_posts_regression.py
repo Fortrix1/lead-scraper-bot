@@ -139,8 +139,16 @@ class FakePage:
         return self._body if sel == "body" else ""
     async def content(self): return "<html><body></body></html>"
     async def eval_on_selector_all(self, sel, js):
-        if sel == "[role='main'] a[href]":
-            return [1, 2, 3, 4, 5]
+        # Faithful browser mimic: count queries return INTS, href queries
+        # return lists. (The old fake returned a list for els.length, which
+        # made 'if _n > 3' crash with list-vs-int the moment the real
+        # scraper compared the count.)
+        if "els.length" in js:
+            if sel == "[role='main'] [role='article']":
+                return 1
+            return 5
+        if "slice" in js:
+            return ["https://www.facebook.com/x/posts/1"] * 5
         return []
     async def evaluate(self, js, arg=None):
         if arg is None:

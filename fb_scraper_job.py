@@ -23,7 +23,7 @@ v14 changes (matches the rewritten fb_scraper.py):
     in their own "partials" list and are delivered under a clearly-labeled
     header - they can never inflate the qualifying count.
 """
-import asyncio, glob, html as htmlmod, json, os, socket, subprocess, sys, time
+import asyncio, glob, html as htmlmod, json, os, queue as _queue, socket, subprocess, sys, threading, time
 from urllib.parse import quote_plus
 from pathlib import Path
 
@@ -151,6 +151,8 @@ def _diag_summary(diag, kept_count, partial_count=0):
                    "the saved session was rejected on the search page",
                "no_keyword_match_on_any_card":
                    "the keyword was not found in any result card's text or links",
+               "time_budget":
+                   "the run hit its safe time limit (FB_SCRAPE_MAX_SECONDS) - raise it for a longer dig",
                "internal_exception":
                    "the scraper hit an internal error mid-run"}.get(reason, reason)
         parts.append(f"⚠️ search INCOMPLETE: {why}. Returning the {kept_count} verified"
@@ -308,19 +310,51 @@ def process_job(data):
         "A few minutes...")
 
     before = set(glob.glob(str(out / "results_*.json")))
-    print(f"  [fb] launching: {' '.join(cmd)}")
+    print(f"  [fb] launching: {' '.join(cmd)}", flush=True)
     proc = subprocess.Popen(cmd, cwd=str(BASE_DIR),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             text=True, bufsize=1)
+    # STREAM the scraper's output line-by-line while it runs. The old code
+    # used proc.communicate(), which buffers EVERYTHING until the process
+    # exits - a 10-minute scrape looked completely frozen in the daemon
+    # window even though it was working fine. Now every line shows live,
+    # and a reader thread + deadline still enforce the 28-minute cap.
     timed_out = False
+    lines = []
+    q = _queue.Queue()
+
+    def _reader():
+        try:
+            for line in (proc.stdout or []):
+                q.put(line)
+        except Exception:
+            pass
+        q.put(None)
+
+    threading.Thread(target=_reader, daemon=True).start()
+    deadline = time.time() + 28 * 60
+    while True:
+        try:
+            line = q.get(timeout=5)
+        except _queue.Empty:
+            if time.time() > deadline:
+                timed_out = True
+                proc.kill()
+                break
+            continue
+        if line is None:
+            break
+        if time.time() > deadline:
+            timed_out = True
+            proc.kill()
+            break
+        lines.append(line)
+        print("  [fb_scraper] " + line.rstrip(), flush=True)
     try:
-        scraper_out, _ = proc.communicate(timeout=28 * 60)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+        proc.wait(timeout=30)
+    except Exception:
         proc.kill()
-        scraper_out, _ = proc.communicate()
-    for line in (scraper_out or "").splitlines():
-        print("  [fb_scraper] " + line)
+    scraper_out = "".join(lines)
     print(f"  [fb] scraper exited, rc={proc.returncode}, timed_out={timed_out}")
     if timed_out:
         md.send_telegram(chat_id, "⏱️ Facebook job hit its time limit - sending whatever finished.")

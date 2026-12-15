@@ -25,10 +25,10 @@ sys.modules["playwright"] = _pw; sys.modules["playwright.async_api"] = _pa
 import fb_scraper as fs
 
 FAILED = []
-def check(name, cond):
+def check(name, cond, extra=""):
     if cond: print(f"PASS  {name}")
     else:
-        FAILED.append(name); print(f"FAIL  {name}")
+        FAILED.append(name); print(f"FAIL  {name} {extra}")
 
 LAGOS = ZoneInfo("Africa/Lagos")
 ts = int(datetime(2026, 12, 13, 10, 30, tzinfo=LAGOS).timestamp())
