@@ -63,6 +63,33 @@ _DOTENV_AVAILABLE = _load_dotenv_files()
 
 BASE_DIR = Path(__file__).resolve().parent
 
+
+# ── Browser environment overrides (Termux / proot / custom Chrome) ──
+def is_termux():
+    """True when running in the Termux app on Android (not inside proot)."""
+    return os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
+
+
+def browser_executable():
+    """Custom Chromium/Chrome path: env var wins, then Termux's pkg chromium.
+    Returns "" when the default Playwright browser should be used."""
+    exe = os.environ.get("BROWSER_EXECUTABLE", "").strip()
+    if exe:
+        return exe
+    termux_chromium = "/data/data/com.termux/files/usr/bin/chromium"
+    if is_termux() and os.path.exists(termux_chromium):
+        return termux_chromium
+    return ""
+
+
+def headless_default():
+    """HEADLESS=1 forces headless; Termux without a display defaults to it."""
+    if os.environ.get("HEADLESS", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if is_termux() and not os.environ.get("DISPLAY"):
+        return True
+    return False
+
 REDIS_URL = os.environ.get("UPSTASH_REDIS_REST_URL", "").rstrip("/")
 REDIS_TOKEN = os.environ.get("UPSTASH_REDIS_REST_TOKEN", "")
 BOT_TOKEN = os.environ.get("SCRAPER_BOT_TOKEN", "")
@@ -799,8 +826,10 @@ def find_job(data):
     review_cap = None
     try:
         if rc not in (None, "", "skip"):
-            review_cap = max(0, int(rc))
-    except Exception:
+            v = int(float(rc))
+            if v >= 0:
+                review_cap = v
+    except (TypeError, ValueError):
         review_cap = None
     sample_mode = bool(data.get("sample_mode"))
     include_seen = bool(data.get("include_seen"))
@@ -827,8 +856,10 @@ def find_job(data):
     try:
         from playwright.sync_api import sync_playwright
         with sync_playwright() as p:
+            _exe = browser_executable()
             browser = p.chromium.launch(
                 headless=True,
+                executable_path=_exe or None,
                 args=["--disable-blink-features=AutomationControlled",
                       "--no-sandbox", "--disable-dev-shm-usage"])
             ctx = browser.new_context(
@@ -1213,24 +1244,49 @@ def fresh_tick():
 # Job dispatch
 # ------------------------------------------------------------------
 
-def _defer_fb_job(data, target_key, reason):
+def _defer_fb_job(data, target_key, reason, notify=None, rearm_delay=0):
     """Hand an FB job to a queue this machine is not allowed to run.
-    Returns True when the job EXPIRED (12h) and was dropped."""
+    Returns True when the job EXPIRED (12h) and was dropped.
+
+    THE REPEATING-MESSAGE FIX (two layers):
+    1. `fb_deferred` / `queued_at` are persisted BEFORE the job is pushed
+       back to Redis. The old code set them on the local dict AFTER the
+       push, so the copy in the queue never carried the flag - every daemon
+       (GitHub cron every 10 min, PC/phone loop every 2 min) that popped the
+       job saw `fb_deferred` unset and sent the whole "queued for your PC"
+       message again. That is the spam you saw after every /menu, /fb,
+       anything.
+    2. Even the first notice goes through a per-chat rate limit
+       (`fb:defermsg:<chat_id>`, NX, 1h TTL), so two daemons racing the same
+       job (GitHub + your PC/phone) can never double-send, and a burst of
+       rescans can't ping more than once an hour."""
     now = int(time.time())
+    chat = str(data.get("chat_id", ""))
     if not data.get("queued_at"):
         data["queued_at"] = now
-    chat = str(data.get("chat_id", ""))
     if now - int(data.get("queued_at") or now) > 12 * 3600:
         send_telegram(chat,
             "⚠️ Your Facebook search expired: no machine able to run it "
             "picked it up within 12 hours.\n\n"
-            "For PC mode: keep the PC on with `python maps_daemon.py` "
-            "running. For cloud mode: check the FB_STATE_JSON secret and "
-            "ALLOW_FB_ON_GITHUB, then send the search again.")
+            "For PC/phone mode: keep the device on with `python maps_daemon.py` "
+            "running and your fb_state.json next to it. For cloud mode: check "
+            "the FB_STATE_JSON secret and ALLOW_FB_ON_GITHUB, then send the "
+            "search again.")
         print(f"  fb job EXPIRED after 12h ({reason})")
         return True
     data.pop("resume_after", None)
+    if rearm_delay:
+        data["resume_after"] = now + rearm_delay
+    first_notice = not data.get("fb_deferred")
+    data["fb_deferred"] = True            # MUST be set before the push
     redis("RPUSH", target_key, json.dumps(data))
+    if first_notice and notify:
+        claimed = redis("SET", f"fb:defermsg:{chat}", "1", "NX", "EX", "3600")
+        if claimed == "OK":
+            notify()
+        else:
+            print(f"  fb defer notice for chat {chat} suppressed "
+                  "(already sent within the last hour)")
     return False
 
 
@@ -1255,17 +1311,21 @@ def handle_job(data):
 
             if runon == "pc":
                 if on_github or not has_state:
-                    if not _defer_fb_job(data, "jobs:find:fb", "pc-mode"):
-                        if not data.get("fb_deferred"):
-                            data["fb_deferred"] = True
-                            send_telegram(str(data.get("chat_id", "")),
-                                "⏳ Your Facebook search is queued for your PC.\n\n"
-                                "It starts automatically the moment the daemon runs "
-                                "on the PC where you did `python fb_scraper.py login` "
-                                "(keep that PC on: python maps_daemon.py). First time "
-                                "there? Run `python fb_scraper.py login` - a Chrome "
-                                "window opens, log in, solve any 'I'm not a robot' in "
-                                "that window, press ENTER when the News Feed is up.")
+                    def _notify_queued_for_device():
+                        send_telegram(str(data.get("chat_id", "")),
+                            "⏳ Your Facebook search is queued for your PC/phone.\n\n"
+                            "It starts automatically the moment the daemon runs on a "
+                            "device that has your Facebook login (fb_state.json) - your "
+                            "PC, or your phone through Termux (setup guide: "
+                            "TERMUX_SETUP.md). Keep that device on with "
+                            "`python maps_daemon.py` running.\n\n"
+                            "First time on that device? Run there:\n"
+                            "  python fb_scraper.py login\n"
+                            "A Chrome window opens - log in, solve any 'I'm not a "
+                            "robot' in that window, press ENTER when the News Feed "
+                            "is fully loaded.")
+                    _defer_fb_job(data, "jobs:find:fb", "pc-mode",
+                                  notify=_notify_queued_for_device)
                     print("  fb job moved to the PC-only queue (jobs:find:fb)")
                     return
                 # PC with a live session -> falls through and runs here.
@@ -1274,20 +1334,19 @@ def handle_job(data):
                 # Keep the job warm in the main queue; re-check every ~10 min.
                 missing = []
                 if not has_state:
-                    missing.append("the FB_STATE_JSON secret (your PC's fb_state.json)")
+                    missing.append("the FB_STATE_JSON secret (your device's fb_state.json)")
                 if on_github and os.environ.get("ALLOW_FB_ON_GITHUB") != "true":
                     missing.append("ALLOW_FB_ON_GITHUB=true")
-                if not data.get("fb_deferred"):
-                    data["fb_deferred"] = True
+                def _notify_cloud_not_ready():
                     send_telegram(str(data.get("chat_id", "")),
                         "☁️ Cloud Facebook isn't ready on this runner yet — missing: "
                         + " and ".join(missing) + ".\n\n"
                         "The job stays warm and runs automatically once it's set up. "
-                        "On your PC: `python fb_scraper.py verify` → when it prints "
+                        "On your device: `python fb_scraper.py verify` → when it prints "
                         "✅ SESSION OK, paste fb_state.json into the FB_STATE_JSON "
                         "secret and set ALLOW_FB_ON_GITHUB=true.")
-                data["resume_after"] = int(time.time()) + 600
-                redis("RPUSH", JOBS_KEY, json.dumps(data))
+                _defer_fb_job(data, JOBS_KEY, "cloud-mode",
+                              notify=_notify_cloud_not_ready, rearm_delay=600)
                 print("  fb cloud job not runnable here - re-armed for +10 min")
                 return
         # Announce EXACTLY which job is starting BEFORE any job-specific

@@ -272,12 +272,29 @@ def human_scroll(page):
 # Browser session
 # ------------------------------------------------------------------
 
+def _termux():
+    return os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
+
+
 def make_context(p, cookies):
-    browser = p.chromium.launch(
-        headless=False,
+    # Browser environment overrides: BROWSER_EXECUTABLE points at a custom
+    # Chromium/Chrome (Termux pkg chromium, proot, WSL...), HEADLESS=1 forces
+    # headless, and Termux without a display defaults to headless since a
+    # headed window cannot open there.
+    kwargs = dict(
+        headless=(os.environ.get("HEADLESS", "").strip().lower() in ("1", "true", "yes"))
+                 or (_termux() and not os.environ.get("DISPLAY")),
         args=["--disable-blink-features=AutomationControlled",
               "--no-sandbox", "--disable-dev-shm-usage"],
     )
+    exe = os.environ.get("BROWSER_EXECUTABLE", "").strip()
+    if not exe and _termux():
+        _tx = "/data/data/com.termux/files/usr/bin/chromium"
+        if os.path.exists(_tx):
+            exe = _tx
+    if exe:
+        kwargs["executable_path"] = exe
+    browser = p.chromium.launch(**kwargs)
     context = browser.new_context(
         viewport={"width": 1366, "height": 850},
         user_agent=UA,

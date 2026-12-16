@@ -443,7 +443,67 @@ def cookie_editor_to_playwright(raw):
     return out
 
 
+def _is_termux():
+    """True inside the Termux app on Android (NOT inside proot-distro Ubuntu,
+    where PREFIX is unset and Playwright's bundled Chromium simply works)."""
+    return os.environ.get("PREFIX", "").startswith("/data/data/com.termux")
+
+
+def _termux_chromium():
+    p = "/data/data/com.termux/files/usr/bin/chromium"
+    return p if os.path.exists(p) else ""
+
+
+# Custom browser path: FB_BROWSER_EXECUTABLE / BROWSER_EXECUTABLE env var, or
+# Termux's pkg chromium when present. Empty = Playwright default browser.
+FB_BROWSER_EXECUTABLE = (os.environ.get("FB_BROWSER_EXECUTABLE")
+                         or os.environ.get("BROWSER_EXECUTABLE")
+                         or _termux_chromium())
+
+
+def _force_headless():
+    """FB_HEADLESS=1 forces headless; Termux without a display (no Termux:X11)
+    defaults to headless since a headed window cannot open there anyway."""
+    if os.environ.get("FB_HEADLESS", "").strip().lower() in ("1", "true", "yes"):
+        return True
+    if _is_termux() and not os.environ.get("DISPLAY"):
+        return True
+    return False
+
+
 async def _launch_browser(p, prefer_headed=True):
+    """Pick a working browser, in order:
+    1. custom executable (Termux chromium / proot / a Chrome path via env)
+    2. real Google Chrome, headed (best Facebook fingerprint)
+    3. bundled Chromium, headed
+    4. headless fallback
+    On Termux the headed attempts are skipped when there is no display - they
+    would only raise and waste seconds - and a missing chromium produces a
+    clear, actionable error instead of a cryptic Playwright crash."""
+    headless = _force_headless()
+    if FB_BROWSER_EXECUTABLE:
+        try:
+            return await p.chromium.launch(executable_path=FB_BROWSER_EXECUTABLE,
+                                           headless=headless, args=STEALTH_ARGS)
+        except Exception as e:
+            print(f"  custom browser failed ({FB_BROWSER_EXECUTABLE}): {str(e)[:120]}")
+            if _is_termux():
+                console.print("[red]Termux chromium failed to start.[/red]")
+                console.print("[red]Reinstall: pkg upgrade && pkg install tur-repo "
+                              "&& pkg install chromium[/red]")
+                console.print("[red]Most reliable on a phone: use proot Ubuntu - "
+                              "see TERMUX_SETUP.md.[/red]")
+            raise
+    if headless:
+        if _is_termux():
+            console.print("[red]No Chromium found on Termux.[/red]")
+            console.print("[red]Install it:  pkg install tur-repo && pkg install "
+                          "chromium[/red]")
+            console.print("[red]Recommended on a phone: proot-distro Ubuntu - "
+                          "see TERMUX_SETUP.md (fb_state.json + headless work "
+                          "there out of the box).[/red]")
+            raise RuntimeError("chromium not installed (Termux)")
+        return await p.chromium.launch(headless=True, args=STEALTH_ARGS)
     if prefer_headed:
         try:
             return await p.chromium.launch(channel="chrome", headless=False,

@@ -1294,6 +1294,25 @@ function scoutSearchLabel(savedSearch, platform) {
       if (tier === 'byoc') payload.byoc = true
     }
     await redis('RPUSH', 'jobs:find', JSON.stringify(payload))
+    // Facebook jobs: drop this user's OLDER fb jobs from BOTH queues so a stale
+    // deferred job can never wake up later and re-trigger the "queued for your
+    // PC" message storm - every new scan starts from a single clean job.
+    if (payload.type === 'fbscrape') {
+      for (const qKey of ['jobs:find', 'jobs:find:fb']) {
+        try {
+          const { result: qJobs } = await redis('LRANGE', qKey, 0, -1)
+          const stale = (qJobs || []).filter(j => {
+            try { const d = JSON.parse(j); return d && d.type === 'fbscrape' && String(d.user_id || '') === String(userId) && String(d.job_id) !== String(payload.job_id) } catch { return false }
+          })
+          if (stale.length) {
+            const staleSet = new Set(stale)
+            const rest = (qJobs || []).filter(j => !staleSet.has(j))
+            await redis('DEL', qKey)
+            if (rest.length) await redis('RPUSH', qKey, ...rest)
+          }
+        } catch {}
+      }
+    }
     if (!ownerRunning) {
       await redis('SET', `inflight:${userId}`, JSON.stringify({ job: payload.job_id, ts: Date.now() }), 'EX', String(2 * 60 * 60))
     }
@@ -5856,15 +5875,24 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     await saveUserQueue(userId, q)
     await redis('DEL', `wake:runs:${userId}`)   // /cancel also stops the auto-continue loop
     await redis('DEL', `inflight:${userId}`)    // free the job slot too (this is what the fix doc already promised)
+    // Purge the user's jobs from BOTH queues - the PC-only FB queue
+    // (jobs:find:fb) used to keep stale Facebook jobs alive forever, which is
+    // one of the ways the "queued for your PC" message kept coming back.
     try {
-      const { result: allJobs } = await redis('LRANGE', 'jobs:find', 0, -1)
-      const mine = (allJobs || []).filter(j => { try { return String(JSON.parse(j).user_id || '') === String(userId) } catch { return false } })
-      if (mine.length) {
-        const mineSet = new Set(mine)
-        const rest = (allJobs || []).filter(j => !mineSet.has(j))
-        await redis('DEL', 'jobs:find')
-        if (rest.length) await redis('RPUSH', 'jobs:find', ...rest)
-        await send(chatId, `🗑 Also removed ${mine.length} of your queued job(s) from the shared queue.`)
+      let removedTotal = 0
+      for (const qKey of ['jobs:find', 'jobs:find:fb']) {
+        const { result: allJobs } = await redis('LRANGE', qKey, 0, -1)
+        const mine = (allJobs || []).filter(j => { try { return String(JSON.parse(j).user_id || '') === String(userId) } catch { return false } })
+        if (mine.length) {
+          const mineSet = new Set(mine)
+          const rest = (allJobs || []).filter(j => !mineSet.has(j))
+          await redis('DEL', qKey)
+          if (rest.length) await redis('RPUSH', qKey, ...rest)
+          removedTotal += mine.length
+        }
+      }
+      if (removedTotal) {
+        await send(chatId, `🗑 Also removed ${removedTotal} of your queued job(s) from the shared queue.`)
       }
     } catch {}
     await unwatchUser(userId)
