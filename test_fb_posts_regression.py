@@ -66,6 +66,23 @@ check("timestamp anchor is preferred source (comment)",
 check("unknown-date status retained for reporting",
       fs._date_filter_status(None, date(2026, 12, 1), None) == "unknown_date_kept")
 
+# ---- v18 unit checks ----
+now_l = datetime.now(LAGOS)
+_mins = fs.latest_post_ts("posted 45 minutes ago")
+check("v18: '45 minutes ago' parsed",
+      _mins is not None and 0 <= (now_l - _mins).total_seconds() / 60 <= 46)
+_yrs = fs.latest_post_ts("started 2 yrs ago")
+check("v18: '2 yrs' parsed (~730 days)",
+      _yrs is not None and 700 <= (now_l - _yrs).days <= 760)
+check("v18: reel kind detected", fs._result_kind("https://www.facebook.com/reel/123") == "reel")
+check("v18: video kind detected", fs._result_kind("https://www.facebook.com/share/v/abc/") == "video")
+check("v18: photo kind detected", fs._result_kind("https://www.facebook.com/photo.php?fbid=9") == "photo")
+check("v18: plain post kind", fs._result_kind("https://www.facebook.com/x/posts/1") == "post")
+check("v18: collector reports has_time", "has_time" in fs.CARD_COLLECT_JS)
+check("v18: click JS has named outcomes",
+      "no_control" in fs.TIMESTAMP_CLICK_JS and "no_card" in fs.TIMESTAMP_CLICK_JS)
+check("v18: click JS supports real-click tagging", "data-fstime" in fs.TIMESTAMP_CLICK_JS)
+
 
 def _fresh_diag():
     fs.DIAG.clear()
@@ -161,6 +178,27 @@ class FakeCtx:
     async def cookies(self): return [{"name": "c_user", "value": "1"}, {"name": "xs", "value": "2"}]
     async def new_page(self): return self._page
 
+
+class FakeClickPage(FakePage):
+    """v18 harness: simulates a feed where the time-control click WORKS.
+    The alive-check passes and the click JS 'navigates' the same tab to a
+    post permalink - the full click-recovery path, no browser needed."""
+    def __init__(self, batches, landing_url):
+        super().__init__(batches)
+        self._landing = landing_url
+
+    async def evaluate(self, js, arg=None):
+        if arg is None:
+            return self._batches.pop(0) if self._batches else []
+        if isinstance(arg, dict) and arg.get("mode") == "click":
+            self.url = self._landing            # same-tab navigation
+            return {"ok": True, "why": "clicked", "via": "text"}
+        if isinstance(arg, dict) and arg.get("mode") == "tag":
+            return {"ok": True, "why": "tagged"}
+        if isinstance(arg, str) and "!!" in js:
+            return True                          # alive-check: card node is live
+        return None
+
 class FakeBrowser:
     def __init__(self, ctx): self._ctx = ctx
     async def new_context(self, **kw): return self._ctx
@@ -184,13 +222,20 @@ def make_card(i, text, post=None, ts=None, ts_href=None, ts_label=None):
             "author_url": f"https://www.facebook.com/author{i}", "ts": ts, "ts_label": ts_label}
 
 
-def run_scrape(tmp, batches, ts_hrefs=None, extract_stub=None):
+def run_scrape(tmp, batches, ts_hrefs=None, extract_stub=None, page=None,
+               no_reels=False):
     """Run the real fs.scrape_posts() against scripted DOM. Returns
     (rc, diag_snapshot, list_of_written_files)."""
-    page = FakePage(batches, ts_hrefs)
+    page = page or FakePage(batches, ts_hrefs)
     ctx = FakeCtx(page)
     orig_pw, orig_state, orig_extract, orig_sleep = \
         fs.async_playwright, fs.STATE_FILE, fs.extract_post, fs.asyncio
+    # v17 harness: isolate the seen-notebook per scenario (fresh tmp DB),
+    # exactly like STATE_FILE. Assertions are unchanged.
+    seen_path = Path(tmp) / "fb_seen.sqlite3"
+    orig_seen_db, orig_seen_env = getattr(fs, "SEEN_DB", None), os.environ.get("FB_SEEN_DB")
+    fs.SEEN_DB = seen_path
+    os.environ["FB_SEEN_DB"] = str(seen_path)
     state = Path(tmp) / "fb_state.json"
     state.write_text(json.dumps({"cookies": [{"name": "c_user", "value": "1"},
                                              {"name": "xs", "value": "2"}], "origins": []}))
@@ -204,7 +249,8 @@ def run_scrape(tmp, batches, ts_hrefs=None, extract_stub=None):
         args = types.SimpleNamespace(query="myshopify.com", type="posts", max=2,
                                      inspect_max=10, max_scrolls=5,
                                      posted_since=None, posted_until=None,
-                                     active_within=1, out=tmp, headless=True)
+                                     active_within=1, out=tmp, headless=True,
+                                     no_reels=no_reels)
         rc = asyncio.run(fs.scrape_posts(args, tmp))
         diag = dict(fs.DIAG)
         files = sorted(Path(tmp).glob("results_*"))
@@ -213,6 +259,12 @@ def run_scrape(tmp, batches, ts_hrefs=None, extract_stub=None):
         fs.STATE_FILE = orig_state
         fs.extract_post = orig_extract
         fs.asyncio = orig_sleep
+        if orig_seen_db is not None:
+            fs.SEEN_DB = orig_seen_db
+        if orig_seen_env is None:
+            os.environ.pop("FB_SEEN_DB", None)
+        else:
+            os.environ["FB_SEEN_DB"] = orig_seen_env
         _fresh_diag()
     return rc, diag, files
 
@@ -350,6 +402,90 @@ def scenario_c(tmp):
           "date unverified" in payload["partials"][0].get("_partial_reason", ""))
 
 
+# ---------- SCENARIO D (v18): --no-reels skips reels, keeps them as partials ----------
+def scenario_d(tmp):
+    opened = []
+
+    async def fake_extract(tab, url):
+        opened.append(url)
+        return {"url": url, "type": "post", "post": True, "name": "R", "author": "R",
+                "author_url": "https://www.facebook.com/r", "result_kind": "reel",
+                "text": "myshopify.com reel", "text_truncated": False,
+                "timestamp": NOW_TS,
+                "date": datetime.fromtimestamp(NOW_TS, LAGOS).strftime("%Y-%m-%d %H:%M"),
+                "date_label": None, "post_permalink": url, "external_links": [],
+                "external_links_truncated": False, "warnings": [],
+                "see_more": {"found": 0, "clicked": 0, "failed": 0, "expanded": 0,
+                             "still_truncated": False},
+                "all_hrefs": [], "related_profiles": []}
+
+    reel_card = make_card(1, "myshopify.com promo", post="https://www.facebook.com/reel/999")
+
+    # Default behavior (no flag): the reel still opens and counts.
+    rc, d, files = run_scrape(tmp, [[reel_card]], extract_stub=fake_extract)
+    check("D-default: reel opened and counted", len(opened) == 1
+          and d["qualifying_results"] == 1, (opened, d["qualifying_results"]))
+
+    # With --no-reels: the reel is NOT opened, skipped, kept as labeled partial.
+    opened2 = []
+
+    async def fake_extract2(tab, url):
+        opened2.append(url)
+        raise AssertionError("reel must never be opened with --no-reels")
+
+    import os as _os
+    tmp_nr = tmp + "_nr"
+    _os.makedirs(tmp_nr, exist_ok=True)
+    rc2, d2, files2 = run_scrape(tmp_nr, [[reel_card]],
+                                 extract_stub=fake_extract2, no_reels=True)
+    check("D-no-reels: reel NOT opened", len(opened2) == 0 and d2["reels_skipped"] == 1)
+    check("D-no-reels: kept as card-only partial", d2["card_only_records"] == 1
+          and d2["partial_results"] == 1)
+    payload = json.loads(next(f for f in files2 if f.suffix == ".json").read_text(encoding="utf-8"))
+    check("D-no-reels: partial says the reel was skipped",
+          payload["partials"][0].get("_reel_skipped") is True
+          and "reel skipped" in payload["partials"][0].get("_partial_reason", ""),
+          payload["partials"][0].get("_partial_reason"))
+
+
+# ---------- SCENARIO E (v18): the date-control click RECOVERY works ----------
+def scenario_e(tmp):
+    opened_urls = []
+
+    async def fake_extract(tab, url):
+        opened_urls.append(url)
+        return {"url": url, "type": "post", "post": True, "name": "Danial", "author": "Danial",
+                "author_url": "https://www.facebook.com/danial", "result_kind": "post",
+                "text": "our new myshopify.com store is live", "text_truncated": False,
+                "timestamp": NOW_TS,
+                "date": datetime.fromtimestamp(NOW_TS, LAGOS).strftime("%Y-%m-%d %H:%M"),
+                "date_label": None, "post_permalink": url, "external_links": [],
+                "external_links_truncated": False, "warnings": [],
+                "see_more": {"found": 0, "clicked": 0, "failed": 0, "expanded": 0,
+                             "still_truncated": False},
+                "all_hrefs": [], "related_profiles": []}
+
+    # A modern card: NO post link anywhere (post=None), keyword in preview,
+    # a live time control. This is exactly the 26-partial shape from the
+    # 2026-12-17 log - v17 could NEVER open these; v18 must.
+    card = make_card(1, "check danial.myshopify.com launch", post=None)
+    card["has_time"] = True
+    landing = "https://www.facebook.com/danial/posts/987654"
+    page = FakeClickPage([[card], [card]], landing)
+    rc, d, files = run_scrape(tmp, [[card], [card]], extract_stub=fake_extract,
+                              page=page)
+    check("E: click recovery OPENED the link-less card",
+          opened_urls == [landing], opened_urls)
+    check("E: click fired exactly once and landed",
+          d["click_attempts"] == 1 and d["opens_via_click"] == 1,
+          (d["click_attempts"], d["opens_via_click"]))
+    check("E: recovered post VERIFIED qualifying", d["qualifying_results"] == 1)
+    check("E: no card-only partial needed", d["card_only_records"] == 0)
+    payload = json.loads(next(f for f in files if f.suffix == ".json").read_text(encoding="utf-8"))
+    check("E: JSON result carries result_kind=post",
+          payload["results"][0].get("result_kind") == "post")
+
+
 if __name__ == "__main__":
     _unit_verdicts()
     import tempfile
@@ -359,7 +495,13 @@ if __name__ == "__main__":
         scenario_b(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         scenario_c(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        scenario_d(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        scenario_e(tmp)
     print()
     if FAILED:
         print(f"{len(FAILED)} FAILED: {FAILED}"); sys.exit(1)
     print("ALL REGRESSION TESTS PASSED")
+
+
