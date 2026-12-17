@@ -905,7 +905,14 @@ def last_post_days_ago(text):
     return max(0.0, delta.total_seconds() / 86400.0)
 
 
+# v19: --fast trims every human pause to ~45% - same structure, less idle.
+FB_FAST = False
+
+
 async def human_pause(a=1.5, b=4.0):
+    if FB_FAST:
+        a *= 0.45
+        b *= 0.45
     await asyncio.sleep(random.uniform(a, b))
 
 
@@ -1963,19 +1970,26 @@ async def _open_via_timestamp_click(page, ctx, card):
       2. click the time label (or its aria-label form),
       3. escalate to a REAL mouse click when the JS click does nothing,
       4. accept the landing URL only when it verifies post-shaped,
-      5. always restore the search tab afterwards.
-    Returns (post_url_or_None, reason) - the reason is a NAMED outcome so the
-    console and the partial record can say exactly why a card stayed closed:
-      no_sid | no_control | card_gone | clicked_no_nav | js_no_result."""
+      5. v19: when the URL never moves, check for the IN-PAGE DIALOG Facebook
+         opens instead of navigating (v18 called this "clicked_no_nav" and
+         threw away posts that HAD opened),
+      6. always restore the search tab afterwards.
+    Returns (post_url_or_None, reason, dialog_rec_or_None) - the reason is a
+    NAMED outcome so the console and the partial record can say exactly why a
+    card stayed closed:
+      no_sid | no_control | card_gone | clicked_no_nav | js_no_result |
+      opened | dialog_no_link. dialog_rec is a full extract_post-shaped record
+      when the post opened as a dialog WITHOUT a permalink inside (the caller
+      can still judge it); it is None in every other case."""
     ident = card.get("identity")
     if not card.get("sid") or not ident:
-        return None, "no_sid"
+        return None, "no_sid", None
     if card.get("has_time") is False:
         # The collector already proved this card shows no time control -
         # a click attempt would be guaranteed dead weight.
-        return None, "no_control"
+        return None, "no_control", None
     if not await _ts_click_locate(page, card):
-        return None, "card_gone"
+        return None, "card_gone", None
     sid = card["sid"]
     before = page.url
     try:
@@ -1984,6 +1998,7 @@ async def _open_via_timestamp_click(page, ctx, card):
         before_pages = [page]
     url = None
     reason = "unknown"
+    drec = None
     try:
         try:
             r = await page.evaluate(TIMESTAMP_CLICK_JS, {"sid": sid, "mode": "click"})
@@ -1992,6 +2007,17 @@ async def _open_via_timestamp_click(page, ctx, card):
         if isinstance(r, dict) and r.get("ok"):
             _diag_bump("click_attempts")
             url = await _watch_landing(page, ctx, before, before_pages, 5000)
+            if not url:
+                # v19: the URL never moved, but Facebook often opens the post
+                # as an IN-PAGE DIALOG on top of the search page. Check for it
+                # before declaring the click dead (v18 logged clicked_no_nav
+                # here and discarded posts that HAD opened).
+                drec = await _extract_from_dialog(page)
+                if drec is not None and drec.get("post_permalink"):
+                    url = drec["post_permalink"]
+                    _diag_bump("dialog_opens")
+                elif drec is not None:
+                    _diag_bump("dialog_only_extracts")
             if not url:
                 # JS .click() fires no handler on some React surfaces -
                 # retry with a REAL Playwright mouse click on the same
@@ -2012,7 +2038,10 @@ async def _open_via_timestamp_click(page, ctx, card):
                                                        before_pages, 5000)
                     except Exception:
                         pass
-            reason = "opened" if url else "clicked_no_nav"
+            if not url and drec is None:
+                reason = "clicked_no_nav"
+            elif url:
+                reason = "opened"
         else:
             reason = r.get("why") if isinstance(r, dict) else "js_no_result"
     finally:
@@ -2039,12 +2068,202 @@ async def _open_via_timestamp_click(page, ctx, card):
             pass
     if url:
         _diag_bump("opens_via_click")
-    elif reason == "clicked_no_nav":
+        return (url, "opened", None)
+    if drec is not None:
+        return (None, "dialog_no_link", drec)
+    if reason == "clicked_no_nav":
         _diag_bump("click_no_nav")
-    return (url, reason)
+    return (None, reason, None)
 
 
-def _accept_opened_post(rec, full_ev, s_date, u_date, qualifying, partials):
+# ------------------------------------------------------------------
+# v19 DIALOG RECOVERY: clicking a time control often opens the post as an
+# IN-PAGE dialog (role="dialog") - the URL never changes, which is exactly
+# why v18 logged "clicked_no_nav" and discarded posts that HAD opened.
+# These helpers detect the dialog, pull the post out of it (full text,
+# author, and - when Facebook includes it - the real permalink), then close
+# it again so the search feed stays usable.
+# ------------------------------------------------------------------
+DIALOG_PROBE_JS = r"""(unused) => {
+    const dl = document.querySelector("div[role='dialog']");
+    if (!dl) return null;
+    const art = dl.querySelector("[role='article']") || dl;
+    const ut = dl.querySelector("[data-utime]");
+    let utime = null;
+    if (ut) { const v = parseInt(ut.getAttribute("data-utime"), 10);
+              if (v > 1000000000) utime = v; }
+    const labels = [];
+    dl.querySelectorAll("[aria-label]").forEach(e => {
+        const t = (e.getAttribute("aria-label") || "").trim();
+        if (t && t.length <= 48) labels.push(t);
+    });
+    return {found: true,
+            hrefs: Array.from(art.querySelectorAll("a[href]"))
+                        .map(a => a.href).slice(0, 100),
+            text: (art.innerText || "").slice(0, 8000),
+            utime: utime,
+            aria_labels: labels.slice(0, 60)};
+}"""
+
+
+async def _extract_from_dialog(page, max_ms=4000):
+    """Poll briefly for an in-page post dialog after a time-control click.
+    Returns a rec shaped like extract_post() output, or None when no dialog
+    appears. When the dialog exposes a post-shaped permalink it is stored as
+    post_permalink so the caller reopens the real page for a full read.
+    The dialog is closed with Escape before returning."""
+    probe = None
+    polls = max(1, int(max_ms // 250))
+    for _ in range(polls):
+        try:
+            probe = await page.evaluate(DIALOG_PROBE_JS,
+                                        {"dialog_probe": True}) or None
+        except Exception:
+            probe = None
+        if probe:
+            break
+        await asyncio.sleep(0.25)
+    if not probe:
+        return None
+    _diag_bump("dialog_detected")
+    hrefs = [h for h in (probe.get("hrefs") or []) if h]
+    buckets = bucket_links(hrefs)
+    permalink = buckets["post"][0] if buckets["post"] else None
+    rec = {"url": permalink, "type": "post", "post": True,
+           "name": None, "author": None, "author_url": None,
+           "text": None, "text_truncated": False,
+           "timestamp": None, "date": None, "date_label": None,
+           "post_permalink": permalink,
+           "external_links": [], "external_links_truncated": False,
+           "warnings": ["extracted from the in-page dialog (post page never navigated)"],
+           "result_kind": _result_kind(permalink) if permalink else "post",
+           "see_more": {"found": 0, "clicked": 0, "failed": 0,
+                        "expanded": 0, "still_truncated": False},
+           "all_hrefs": hrefs[:150]}
+    body = re.sub(r"[ \t]+", " ", probe.get("text") or "").strip()
+    rec["text"] = body[:TEXT_CAP]
+    rec["text_truncated"] = len(body) > TEXT_CAP
+    # author: first profile-shaped link inside the dialog + header-name read
+    prof = buckets["profile"][0] if buckets["profile"] else None
+    if prof:
+        rec["author_url"] = prof
+    a_name = author_from_text(body)
+    if a_name:
+        rec["author"] = a_name
+        rec["name"] = a_name
+        rec["author_source"] = "post_text"
+    elif prof:
+        slug = urlparse(prof).path.strip("/").split("/")[0]
+        if slug and not slug.endswith(".php"):
+            rec["author"] = slug
+            rec["name"] = slug
+            rec["warnings"].append("author name taken from profile slug")
+    # timestamp: exact data-utime first, then visible/aria labels (approximate)
+    ts = probe.get("utime")
+    if ts:
+        rec["timestamp"] = int(ts)
+        rec["date"] = datetime.fromtimestamp(int(ts), tz=LAGOS).strftime(
+            "%Y-%m-%d %H:%M")
+    else:
+        approx = None
+        for lab in probe.get("aria_labels") or []:
+            approx = latest_post_ts(lab)
+            if approx is not None:
+                rec["date_label"] = lab[:80]
+                break
+        if approx is None and body:
+            approx = latest_post_ts(body)
+        if approx is not None:
+            rec["timestamp"] = int(approx.timestamp())
+            rec["date"] = approx.strftime("%Y-%m-%d %H:%M")
+            rec["date_approximate"] = True
+            rec["warnings"].append(
+                "publication date approximate - parsed from a visible label")
+    ext = []
+    for l in buckets["external"][:EXTERNAL_LINK_CAP]:
+        ext.append({"url": l, "text": ""})
+    rec["external_links"] = ext
+    rec["related_profiles"] = buckets["profile"][:10]
+    # close the dialog so the search feed stays usable
+    try:
+        kb = getattr(page, "keyboard", None)
+        if kb is not None:
+            await kb.press("Escape")
+            await asyncio.sleep(0.3)
+    except Exception:
+        pass
+    return rec
+
+
+# ------------------------------------------------------------------
+# v19 PROFILE FALLBACK: a search card that matches the keyword but exposes
+# NO post-shaped control can still be verified - the card names its author,
+# and the author's own timeline DOES expose real permalinks. For promising
+# cards we visit the author timeline, find the post whose text matches the
+# card (or carries the keyword), and return its permalink for the normal
+# fully-verified open. Capped by --verify-max so runs stay fast.
+# ------------------------------------------------------------------
+PROFILE_POSTS_JS = r"""(unused) => {
+    const main = document.querySelector("[role='main']") || document.body;
+    const arts = Array.from(main.querySelectorAll("[role='article']"));
+    const postish = (h) => {
+        if (!h) return false;
+        return /permalink\.php\?[^#]*story_fbid=\d+/.test(h)
+            || /\/story\.php\?[^#]*story_fbid=\d+/.test(h)
+            || /\/posts\/(pfbid[\w-]+|\d+)(?:[/?#]|$)/.test(h)
+            || /\/videos\/(pfbid[\w-]+|\d+)(?:[/?#]|$)/.test(h)
+            || /\/photos\/(pfbid[\w-]+|[^\s?#]+)(?:[/?#]|$)/.test(h)
+            || /\/photo(?:\.php)?\?[^#]*fbid=\d+/.test(h)
+            || /[?&]story_fbid=\d+/.test(h)
+            || /facebook\.com\/pfbid[\w-]+/.test(h)
+            || /\/share\/[pvr]\/[\w-]+/.test(h);
+    };
+    return arts.slice(0, 30).map(a => {
+        const ta = a.querySelector("[data-utime]");
+        let link = null;
+        if (ta) { const x = ta.closest ? ta.closest("a[href]") : null;
+                  if (x && postish(x.href)) link = x.href; }
+        if (!link) { const m = Array.from(a.querySelectorAll("a[href]"))
+                                    .find(x => postish(x.href));
+                     link = m ? m.href : null; }
+        return {text: (a.innerText || "").slice(0, 4000), link: link};
+    });
+}"""
+
+
+async def _verify_via_profile(tab, card, keyword):
+    """Visit the card author's timeline, find the post matching the card
+    text (or carrying the keyword), return its permalink. None = not found
+    (the caller keeps the card as a labeled partial)."""
+    a_url = card.get("author_url")
+    if not a_url:
+        return None
+    _diag_bump("profile_verify_attempts")
+    try:
+        await tab.goto(a_url, wait_until="domcontentloaded", timeout=30000)
+        await dismiss_overlays(tab)
+        await human_pause(1.0, 1.8)
+        arts = await tab.evaluate(PROFILE_POSTS_JS,
+                                  {"profile_posts": True}) or []
+    except Exception:
+        return None
+    kw_l = (keyword or "").lower()
+    snip = _norm_text(card.get("text", ""))[:60]
+    snip30 = snip[:30] if len(snip) >= 30 else ""
+    for a in arts:
+        link = a.get("link")
+        if not link or not is_post_link(link):
+            continue
+        t = _norm_text(a.get("text", ""))
+        if (snip30 and snip30 in t) or (kw_l and kw_l in t):
+            # articles arrive newest-first: the first hit is the latest post
+            _diag_bump("profile_verify_hits")
+            return link
+    return None
+
+
+def _accept_opened_post(rec, full_ev, s_date, u_date, qualifying, partials,
+                        require_text_match=False):
     """Single verdict point for an OPENED post. Returns:
       "qualifying" - fully verified: keyword evidence + date (when a date
                      filter is selected) both check out -> counts toward --max.
@@ -2052,13 +2271,32 @@ def _accept_opened_post(rec, full_ev, s_date, u_date, qualifying, partials):
                      (keyword absent is NOT partial - that's a reject; only an
                      unverifiable DATE with a date filter selected lands here).
                      Saved clearly labeled, NEVER counted toward --max.
-      "rejected"   - failed the keyword or date filter."""
+      "rejected"   - failed the keyword or date filter.
+    v19: URL-only keyword evidence is labeled match_confidence="medium"
+    (keyword found in a LINK inside the post, not in the text), and with
+    --require-text-match it is demoted to a labeled partial."""
     date_filter_active = (s_date is not None or u_date is not None)
     if full_ev is None:
         _diag_bump("rejected_no_keyword_match")
         return "rejected"
     rec["match_type"] = full_ev["type"]
     rec["match_evidence"] = full_ev["evidence"]
+    # v19 honest confidence: keyword in the post TEXT is a strong signal;
+    # keyword only in a LINK inside the post is medium (it proves the poster
+    # links out to the keyword domain - a lead, but not a spoken mention).
+    if full_ev["type"] in ("domain_in_url", "keyword_in_url"):
+        rec["match_confidence"] = "medium"
+        rec["match_note"] = ("keyword found in a LINK inside this post, "
+                             "not in the post text")
+    else:
+        rec["match_confidence"] = "high"
+    if require_text_match and full_ev["type"] in ("domain_in_url", "keyword_in_url"):
+        _diag_bump("unverified_keyword_matches")
+        rec["_partial_reason"] = ("keyword only in a LINK inside the post "
+                                  "(--require-text-match) - excluded from the "
+                                  "verified count")
+        partials.append(rec)
+        return "partial"
     dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
     rec["date_filter_status"] = dfs
     if dfs == "outside_range":
@@ -2147,6 +2385,12 @@ async def scrape_posts(args, out):
     # used). Honor it now, and add a hard wall-clock budget so a stuck page
     # can never make the run spin forever.
     max_scrolls = min(max(int(getattr(args, "max_scrolls", 25) or 25), 1), 150)
+    # v19 options: profile-verify cap, strict text matching, fast pacing.
+    global FB_FAST
+    verify_max = min(max(int(getattr(args, "verify_max", 3) or 0), 0), 20)
+    require_text_match = bool(getattr(args, "require_text_match", False))
+    FB_FAST = bool(getattr(args, "fast", False))
+    DIAG["profile_verify_limit"] = verify_max
     try:
         budget = int(os.environ.get("FB_SCRAPE_MAX_SECONDS", "1500"))
     except Exception:
@@ -2374,18 +2618,67 @@ async def scrape_posts(args, out):
                     # post whose own card never mentions the keyword would be
                     # rejected 10-15s later anyway. Your log had 37 such cards.
                     if not post_url and ev and sid:
-                        clicked_url, click_why = await _open_via_timestamp_click(
-                            page, ctx, card)
+                        clicked_url, click_why, dialog_rec = \
+                            await _open_via_timestamp_click(page, ctx, card)
                         if clicked_url:
                             post_url = clicked_url
                             console.print(f"  [dim]permalink recovered via date-control"
                                           f" click ({click_why}): {clicked_url[:70]}[/dim]")
+                        elif dialog_rec is not None:
+                            # v19: the click DID open the post - as an in-page
+                            # dialog (the URL never moved, which v18 misread as
+                            # "clicked_no_nav"). Judge the dialog content now.
+                            inspected += 1
+                            _diag_bump("candidates_inspected")
+                            if not dialog_rec.get("error"):
+                                _diag_bump("posts_fully_extracted")
+                            full_hrefs = with_redirect_targets(
+                                (dialog_rec.get("all_hrefs") or []) +
+                                [l.get("url") for l in (dialog_rec.get("external_links") or [])])
+                            full_ev = match_evidence(dialog_rec.get("text"),
+                                                     full_hrefs, args.query)
+                            verdict = _accept_opened_post(
+                                dialog_rec, full_ev, s_date, u_date,
+                                qualifying, partials,
+                                require_text_match=require_text_match)
+                            if verdict == "qualifying":
+                                if dialog_rec.get("match_confidence") == "medium":
+                                    note = ("MATCH BY LINK (in-page dialog) - counts,"
+                                            " keyword was in a link, not the text")
+                                else:
+                                    note = ("VERIFIED match (in-page dialog) -"
+                                            " counts toward your total")
+                            elif verdict == "partial":
+                                note = "PARTIAL - opened in dialog but unverified, not counted"
+                            else:
+                                note = "no match (dialog content)"
+                            who = dialog_rec.get("author")
+                            console.print(f"  [{inspected}/{inspect_max}] opened IN PAGE DIALOG"
+                                          f" -> {note}" + (f" | by: {who}" if who else ""))
+                            if seen_conn is not None:
+                                seen_mark(seen_conn, ident, verdict,
+                                          dialog_rec.get("post_permalink"))
+                            await human_pause(0.5, 1.0)
+                            continue
                         else:
                             card["_click_fail"] = click_why
                             if click_why == "no_control":
                                 _diag_bump("click_no_control")
                             elif click_why == "card_gone":
                                 _diag_bump("click_card_gone")
+                            # v19 PROFILE FALLBACK: the card matched the keyword
+                            # but nothing on the card itself can open it. The
+                            # author's own timeline DOES expose real permalinks -
+                            # try there (capped by --verify-max for speed).
+                            if verify_max > 0 and card.get("author_url") \
+                                    and DIAG.get("profile_verify_attempts", 0) < verify_max:
+                                if tab is None:
+                                    tab = await ctx.new_page()
+                                perm = await _verify_via_profile(tab, card, args.query)
+                                if perm:
+                                    post_url = perm
+                                    console.print(f"  [dim]permalink recovered via the"
+                                                  f" author's profile: {perm[:70]}[/dim]")
                     # v18 --no-reels: a posts search does not have to accept
                     # reels; a skipped reel becomes a labeled partial instead.
                     if post_url and getattr(args, "no_reels", False) \
@@ -2413,12 +2706,14 @@ async def scrape_posts(args, out):
                                 "partial": "PARTIAL - opened but unverified, not counted",
                                 "rejected": "no match"}[verdict]
                         kind = rec.get("result_kind") or "post"
+                        who = rec.get("author") or rec.get("name")
                         console.print(f"  [{inspected}/{inspect_max}] opened {kind}"
                                       f" {post_url[:72]} -> {note}"
-                                      + ("" if full_ev is None else f" ({full_ev['type']})"))
+                                      + ("" if full_ev is None else f" ({full_ev['type']})")
+                                      + (f" | by: {who}" if who else ""))
                         if seen_conn is not None:
                             seen_mark(seen_conn, ident, verdict, post_url)
-                        await human_pause(0.8, 1.6)
+                        await human_pause(0.5, 1.0)
                         continue
 
                     # 3) No verified way to open this post -> card-only
@@ -2516,7 +2811,23 @@ async def scrape_posts(args, out):
                               f"  [containers: {DIAG.get('result_containers', 0)},"
                               f" anchors: {DIAG.get('anchors_total', 0)}]")
                 await page.mouse.wheel(0, 3200)
-                await human_pause(1.5, 2.6)
+                # v19: wait SMARTER, not longer - poll for the feed actually
+                # growing instead of sleeping a fixed 1.5-2.6s on every scroll.
+                try:
+                    _base = await page.eval_on_selector_all(
+                        "[role='main'] [role='article']", "els => els.length")
+                except Exception:
+                    _base = 0
+                for _ in range(9):
+                    await asyncio.sleep(0.3)
+                    try:
+                        _n2 = await page.eval_on_selector_all(
+                            "[role='main'] [role='article']", "els => els.length")
+                    except Exception:
+                        _n2 = _base
+                    if _n2 > _base:
+                        break
+                await human_pause(0.3, 0.6)
                 scrolls += 1
                 _diag_bump("scrolls_performed")
 
@@ -2653,6 +2964,30 @@ async def scrape_posts(args, out):
         DIAG["incomplete_reason"] = "facebook_exposed_limited_candidates"
         DIAG["stop_reason"] = "limited_candidates"
 
+    # v19: answer "who posted?" in plain sight - every author attached to a
+    # result, verified or partial, with their profile link when one exists.
+    console.print("[cyan]PEOPLE FOUND THIS RUN:[/cyan]")
+    _ppl, _ppl_seen = [], set()
+    for r in uniq:
+        _k = (r.get("author"), r.get("author_url"))
+        if _k in _ppl_seen:
+            continue
+        _ppl_seen.add(_k)
+        _ppl.append(f"  - {r.get('author') or '(name not visible)'}  |  "
+                    f"{r.get('author_url') or '(profile link not found)'}  |  VERIFIED post")
+    for r in partials_u:
+        _k = (r.get("author"), r.get("author_url"))
+        if _k in _ppl_seen:
+            continue
+        _ppl_seen.add(_k)
+        _ppl.append(f"  - {r.get('author') or '(name not visible)'}  |  "
+                    f"{r.get('author_url') or '(profile link not found)'}  |  unverified partial")
+    if _ppl:
+        for ln in _ppl:
+            console.print(ln)
+    else:
+        console.print("  (no author names identified this run)")
+
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     json_path, txt_path, html_path = write_post_reports(uniq, partials_u, DIAG, out, stamp)
 
@@ -2746,6 +3081,10 @@ def _print_diag():
         f"time-control clicks: fired {d.get('click_attempts', 0)} / opened {d.get('opens_via_click', 0)}"
         f" / no-nav {d.get('click_no_nav', 0)} / no-control {d.get('click_no_control', 0)}"
         f" / card-gone {d.get('click_card_gone', 0)} / fresh-sids {d.get('fresh_sids', 0)}",
+        f"in-page dialogs: detected {d.get('dialog_detected', 0)} / opened-permalink"
+        f" {d.get('dialog_opens', 0)} / text-only extract {d.get('dialog_only_extracts', 0)}",
+        f"profile verify: attempted {d.get('profile_verify_attempts', 0)} /"
+        f" opened {d.get('profile_verify_hits', 0)} (limit {d.get('profile_verify_limit', 0)})",
         f"notebook skips: {d.get('seen_skipped', 0)}   card expansions skipped: {d.get('card_expand_skipped', 0)}"
         f"   reels skipped: {d.get('reels_skipped', 0)}",
         f"VERIFIED keyword matches (opened posts): {d['keyword_matches']}"
@@ -3014,6 +3353,15 @@ def main():
                    help="wipe the seen-post notebook (fb_seen.sqlite3) before running")
     s.add_argument("--no-reels", action="store_true",
                    help="skip /reel/ results in posts searches (keep posts only)")
+    s.add_argument("--verify-max", type=int, default=3,
+                   help="link-less matching cards to VERIFY by visiting the author's"
+                        " profile (default 3, 0 disables)")
+    s.add_argument("--require-text-match", action="store_true",
+                   help="only count posts whose TEXT contains the keyword;"
+                        " keyword-in-a-link matches become labeled partials")
+    s.add_argument("--fast", action="store_true",
+                   help="trim human-like pauses ~55%% for faster runs (slightly"
+                        " higher detection risk)")
 
     args = ap.parse_args()
     rc = 0

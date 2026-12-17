@@ -199,6 +199,61 @@ class FakeClickPage(FakePage):
             return True                          # alive-check: card node is live
         return None
 
+
+class FakeDialogPage(FakeClickPage):
+    """v19 harness: the time-control click opens the post as an IN-PAGE
+    dialog - the URL never moves, exactly the behaviour v18 misread as
+    'clicked_no_nav'. The dialog payload is scripted."""
+    def __init__(self, batches, dialog_payload):
+        super().__init__(batches, landing_url=None)
+        self._dialog = dialog_payload
+        self.probe_hits = 0
+        self.escape_presses = 0
+
+        class _KB:
+            def __init__(self, outer):
+                self._o = outer
+            async def press(self, key):
+                self._o.escape_presses += 1
+        self.keyboard = _KB(self)
+
+    async def evaluate(self, js, arg=None):
+        if arg is None:
+            return self._batches.pop(0) if self._batches else []
+        if isinstance(arg, dict) and arg.get("dialog_probe"):
+            self.probe_hits += 1
+            return self._dialog
+        if isinstance(arg, dict) and arg.get("mode") in ("click", "tag"):
+            return {"ok": True, "why": "clicked" if arg["mode"] == "click" else "tagged"}
+        if isinstance(arg, str) and "!!" in js:
+            return True
+        return None
+
+
+class FakeProfilePage(FakePage):
+    """v19 harness: the search card has NO time control (click JS fails),
+    but the author's own timeline DOES expose a real permalink."""
+    def __init__(self, batches, profile_payload):
+        super().__init__(batches)
+        self._profile = profile_payload
+        self.gotos = []
+
+    async def goto(self, url, *a, **k):
+        self.gotos.append(url)
+
+    async def evaluate(self, js, arg=None):
+        if arg is None:
+            return self._batches.pop(0) if self._batches else []
+        if isinstance(arg, dict) and arg.get("profile_posts"):
+            return self._profile
+        if isinstance(arg, dict) and arg.get("mode") in ("click", "tag"):
+            return {"ok": False, "why": "no_control"}
+        if isinstance(arg, dict) and arg.get("dialog_probe"):
+            return None
+        if isinstance(arg, str) and "!!" in js:
+            return True
+        return None
+
 class FakeBrowser:
     def __init__(self, ctx): self._ctx = ctx
     async def new_context(self, **kw): return self._ctx
@@ -223,9 +278,10 @@ def make_card(i, text, post=None, ts=None, ts_href=None, ts_label=None):
 
 
 def run_scrape(tmp, batches, ts_hrefs=None, extract_stub=None, page=None,
-               no_reels=False):
+               no_reels=False, **extra):
     """Run the real fs.scrape_posts() against scripted DOM. Returns
-    (rc, diag_snapshot, list_of_written_files)."""
+    (rc, diag_snapshot, list_of_written_files). Extra kwargs are forwarded
+    onto the args namespace (verify_max, require_text_match, ...)."""
     page = page or FakePage(batches, ts_hrefs)
     ctx = FakeCtx(page)
     orig_pw, orig_state, orig_extract, orig_sleep = \
@@ -250,7 +306,12 @@ def run_scrape(tmp, batches, ts_hrefs=None, extract_stub=None, page=None,
                                      inspect_max=10, max_scrolls=5,
                                      posted_since=None, posted_until=None,
                                      active_within=1, out=tmp, headless=True,
-                                     no_reels=no_reels)
+                                     no_reels=no_reels,
+                                     verify_max=extra.pop("verify_max", 3),
+                                     require_text_match=extra.pop("require_text_match", False),
+                                     fast=True)
+        for k, v in extra.items():
+            setattr(args, k, v)
         rc = asyncio.run(fs.scrape_posts(args, tmp))
         diag = dict(fs.DIAG)
         files = sorted(Path(tmp).glob("results_*"))
@@ -486,8 +547,145 @@ def scenario_e(tmp):
           payload["results"][0].get("result_kind") == "post")
 
 
+# ---------- v19 unit checks: honest match confidence ----------
+def unit_labels():
+    _fresh_diag()
+    q, p = [], []
+    ev_url = {"type": "domain_in_url",
+              "evidence": "https://danial.myshopify.com"}
+    r = {"timestamp": NOW_TS, "text": "new store launch, link in bio"}
+    v = fs._accept_opened_post(r, ev_url, None, None, q, p)
+    check("I: URL-only match labeled medium confidence",
+          v == "qualifying" and r.get("match_confidence") == "medium"
+          and "LINK" in (r.get("match_note") or ""))
+    q2, p2 = [], []
+    r2 = {"timestamp": NOW_TS, "text": "link only"}
+    v2 = fs._accept_opened_post(r2, ev_url, None, None, q2, p2,
+                                require_text_match=True)
+    check("I: --require-text-match demotes URL-only match to partial",
+          v2 == "partial" and len(q2) == 0 and len(p2) == 1
+          and "LINK" in p2[0].get("_partial_reason", ""))
+    ev_text = {"type": "text", "evidence": "myshopify.com"}
+    r3 = {"timestamp": NOW_TS, "text": "myshopify.com"}
+    v3 = fs._accept_opened_post(r3, ev_text, None, None, [], [],
+                                require_text_match=True)
+    check("I: text match unaffected by require flag",
+          v3 == "qualifying" and r3.get("match_confidence") == "high")
+
+
+# ---------- SCENARIO F (v19): click opens an IN-PAGE dialog WITH permalink ----------
+def scenario_f(tmp):
+    opened_urls = []
+    permalink = "https://www.facebook.com/dialogauthor/posts/555"
+
+    async def fake_extract(tab, url):
+        opened_urls.append(url)
+        return {"url": url, "type": "post", "post": True, "name": "Danial",
+                "author": "Danial", "author_url": "https://www.facebook.com/danial",
+                "result_kind": "post",
+                "text": "our myshopify.com store is live", "text_truncated": False,
+                "timestamp": NOW_TS,
+                "date": datetime.fromtimestamp(NOW_TS, LAGOS).strftime("%Y-%m-%d %H:%M"),
+                "date_label": None, "post_permalink": url, "external_links": [],
+                "external_links_truncated": False, "warnings": [],
+                "see_more": {"found": 0, "clicked": 0, "failed": 0, "expanded": 0,
+                             "still_truncated": False},
+                "all_hrefs": [], "related_profiles": []}
+
+    card = make_card(1, "check myshopify.com launch", post=None)
+    card["has_time"] = True
+    payload = {"found": True,
+               "hrefs": ["https://www.facebook.com/dialogauthor", permalink],
+               "text": "Danial\n\u00b7\nmyshopify.com launch dialog\n45 minutes ago",
+               "utime": NOW_TS,
+               "aria_labels": ["December 17, 2026 at 6:00 PM"]}
+    page = FakeDialogPage([[card], [card]], payload)
+    rc, d, files = run_scrape(tmp, [[card], [card]], extract_stub=fake_extract,
+                              page=page)
+    check("F: dialog detected + permalink recovered",
+          d["dialog_detected"] == 1 and d["dialog_opens"] == 1,
+          (d.get("dialog_detected"), d.get("dialog_opens")))
+    check("F: real page opened on the dialog permalink",
+          opened_urls == [permalink], opened_urls)
+    check("F: post VERIFIED qualifying via dialog",
+          d["qualifying_results"] == 1 and d["candidates_inspected"] == 1)
+    check("F: dialog closed with Escape", page.escape_presses >= 1)
+
+
+# ---------- SCENARIO G (v19): dialog WITHOUT permalink still judged ----------
+def scenario_g(tmp):
+    async def boom(tab, url):
+        raise AssertionError("no permalink in dialog - must not navigate")
+
+    card = make_card(1, "check myshopify.com launch", post=None)
+    card["has_time"] = True
+    payload = {"found": True,
+               "hrefs": ["https://www.facebook.com/dialogauthor"],
+               "text": "Author G\n\u00b7\nhuge myshopify.com sale announcement with plenty of text here\n45 minutes ago\nLike\nComment\nShare",
+               "utime": None,
+               "aria_labels": []}
+    page = FakeDialogPage([[card], [card]], payload)
+    rc, d, files = run_scrape(tmp, [[card], [card]], extract_stub=boom,
+                              page=page)
+    check("G: dialog-only extraction counted as opened",
+          d["dialog_detected"] == 1 and d["dialog_only_extracts"] == 1
+          and d["candidates_inspected"] == 1)
+    check("G: no navigation happened", d["posts_fully_extracted"] == 1)
+    check("G: dialog post kept as honest PARTIAL (approximate date)",
+          d["qualifying_results"] == 0 and d["partial_results"] == 1)
+    payload_json = json.loads(next(f for f in files if f.suffix == ".json")
+                              .read_text(encoding="utf-8"))
+    part = payload_json["partials"][0]
+    check("G: partial carries author + dialog warning",
+          part.get("author") == "Author G"
+          and any("in-page dialog" in w for w in part.get("warnings", [])),
+          (part.get("author"), part.get("warnings")))
+
+
+# ---------- SCENARIO H (v19): PROFILE FALLBACK verifies a link-less card ----------
+def scenario_h(tmp):
+    opened_urls = []
+
+    async def fake_extract(tab, url):
+        opened_urls.append(url)
+        return {"url": url, "type": "post", "post": True, "name": "Author 1",
+                "author": "Author 1", "author_url": "https://www.facebook.com/author1",
+                "result_kind": "post",
+                "text": "myshopify.com store now open", "text_truncated": False,
+                "timestamp": NOW_TS,
+                "date": datetime.fromtimestamp(NOW_TS, LAGOS).strftime("%Y-%m-%d %H:%M"),
+                "date_label": None, "post_permalink": url, "external_links": [],
+                "external_links_truncated": False, "warnings": [],
+                "see_more": {"found": 0, "clicked": 0, "failed": 0, "expanded": 0,
+                             "still_truncated": False},
+                "all_hrefs": [], "related_profiles": []}
+
+    card1 = make_card(1, "myshopify.com big launch post number one", post=None)
+    card1["has_time"] = True
+    card2 = make_card(2, "myshopify.com second matching post here", post=None)
+    card2["has_time"] = True
+    profile_payload = [{"text": "Author 1\nmyshopify.com big launch post number one",
+                        "link": "https://www.facebook.com/author1/posts/777"}]
+    page = FakeProfilePage([[card1, card2], [card1, card2]], profile_payload)
+    rc, d, files = run_scrape(tmp, [], extract_stub=fake_extract, page=page,
+                              verify_max=1)
+    check("H: profile visited for the first matching card",
+          page.gotos == ["https://www.facebook.com/search/posts/?q=myshopify.com",
+                         "https://www.facebook.com/author1"], page.gotos)
+    check("H: permalink recovered from the author timeline",
+          d["profile_verify_attempts"] == 1 and d["profile_verify_hits"] == 1,
+          (d.get("profile_verify_attempts"), d.get("profile_verify_hits")))
+    check("H: recovered post fully VERIFIED",
+          d["qualifying_results"] == 1
+          and opened_urls == ["https://www.facebook.com/author1/posts/777"],
+          opened_urls)
+    check("H: verify cap respected - second card stayed a labeled partial",
+          d["partial_results"] == 1 and len(opened_urls) == 1)
+
+
 if __name__ == "__main__":
     _unit_verdicts()
+    unit_labels()
     import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         scenario_a(tmp)
@@ -499,6 +697,12 @@ if __name__ == "__main__":
         scenario_d(tmp)
     with tempfile.TemporaryDirectory() as tmp:
         scenario_e(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        scenario_f(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        scenario_g(tmp)
+    with tempfile.TemporaryDirectory() as tmp:
+        scenario_h(tmp)
     print()
     if FAILED:
         print(f"{len(FAILED)} FAILED: {FAILED}"); sys.exit(1)
