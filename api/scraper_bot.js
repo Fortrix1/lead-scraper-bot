@@ -1,53 +1,12 @@
 // api/scraper_bot.js
 // Personal Telegram lead-scraper bot — hosted on Vercel
-// v11 (this build):
-//   • 🌍 MULTI-COUNTRY store searches: the /scout country step is now a
-//     multi-select — tap as many countries as you like (✅ = picked), then
-//     press "✅ Done — start search". A store passes if it provably sells
-//     to ANY picked country. Also: /country NG US GH sets several at once.
-//   • ♻️ SELF-HEALING AUTO-CONTINUE: the self-webhook now retries 3× with
-//     backoff, and every unfinished run is put on a wake:watch list — ANY
-//     later message/callback resumes it, and an external free cron ping
-//     (GET .../api/scraper_bot.js?wake=1, see SETUP.md) resumes one armed
-//     run per hit even when Vercel freezes self-calls completely.
 // v4: admin lock, audit log, /fresh as automatic tick switch, relay-aware age lookups
 // v5: scout date windows skip the redundant freshness question (the chosen
 //     window is enforced strictly, then it goes straight to the password
 //     question); new AI Site Hunter module (/hunt + /check + 🤖 buttons) that
 //     finds AI-builder sites (Lovable/Framer/v0/Bolt...) via crt.sh CT logs,
 //     fingerprints them, scores AI copy, and pulls owner contacts.
-// v10 (this build):
-//   • 📱 STRICT-SOCIAL STARVATION FIX: the social-link extractor only matched
-//     "https?://" URLs, so stores linking Facebook/Instagram protocol-relative
-//     ("//facebook.com/x") or bare ("facebook.com/x") — extremely common in
-//     Shopify/Wix themes — were read as "no social" and dropped. That's why a
-//     USA + Facebook-required + last-14-days run checked 366 stores and
-//     delivered ~1. The extractor now catches all three forms (+ fb.com/fb.me
-//     short links, web.facebook.com), normalizes them, then live-validates.
-//   • ⚠️ NEAR-MISS TOP-UP: when a run ends SHORT of the requested count purely
-//     because the required-social filter starved it, the wrap-up also delivers
-//     the stores that passed EVERY OTHER filter (status/live, not locked,
-//     country, freshness, niche) but lack the demanded social — clearly tagged
-//     — plus one-tap buttons that rerun the SAME search with one filter
-//     loosened (any social / any country / any age). No more "1 of 366".
-// v9 (this build):
-//   • 🧪 Niche searches are PRODUCT-LEVEL end to end: the urlscan pool is no
-//     longer title-filtered (a store called "Glow Labs" whose title never says
-//     "jewelry" was invisible to discovery) — every candidate is qualified
-//     against its LIVE catalog with category product keywords (jewelry →
-//     earrings, necklace, bracelet, ring, pendant…; beauty → serum, cleanser,
-//     lipstick…). This fixes "source finished — 0 usable of 22".
-//   • 🌍 COUNTRY filter for online-store searches: detected from the currency
-//     printed on the page (£/€/₦/R$/KSh…), phone prefixes, page language and
-//     address keywords. Picked in the flow, or shared via /country.
-//   • 🔁 AUTO-CONTINUE that actually fires: the self-webhook is now AWAITED
-//     before the response is sent (Vercel froze the fire-and-forget fetch, so
-//     hunts silently stalled until you typed something). Works for /scout AND
-//     /hunt AND deep search — nothing to do with GitHub Actions.
-//   • 📱 STRICT SOCIAL fallback: when you demand Facebook/Instagram, the bot
-//     now also crawls the store's contact/about pages for that link before
-//     dropping the lead (footer-only socials no longer zero out a run).
-// v8:
+// v8 (this build):
 //   • 🏬 ONLINE STORES menu with a platform picker: Shopify / Wix / Etsy /
 //     More (WooCommerce, Squarespace, custom builders) — one deep pipeline.
 //   • PRODUCT-LEVEL niche verification (3+ matching products from the LIVE
@@ -65,14 +24,7 @@
 
 module.exports = async (req, res) => {
   res.setHeader('Access-Control-Allow-Origin', '*')
-  // Keep-alive ping detection (must run BEFORE the GET early-return so cron
-  // pingers work): header x-auto-ping: 1 (or your WAKE_PING_SECRET), or
-  // ?wake=1 in the query (add &key=YOURSECRET when a secret is set).
-  const pingSecret = process.env.WAKE_PING_SECRET || ''
-  const _urlStr = String(req.url || '')
-  const isWakePing = (req.headers['x-auto-ping'] === (pingSecret || '1')) ||
-    (/[?&]wake=1(?:&|$)/.test(_urlStr) && (!pingSecret || new RegExp('[?&]key=' + pingSecret.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '(?:&|$)').test(_urlStr)))
-  if (req.method === 'GET' && !isWakePing) return res.status(200).send('OK')
+  if (req.method === 'GET') return res.status(200).send('OK')
 
   const BOT_TOKEN = process.env.SCRAPER_BOT_TOKEN || ''
   const REDIS_URL   = process.env.UPSTASH_REDIS_REST_URL   || ''
@@ -97,94 +49,15 @@ module.exports = async (req, res) => {
   const BATCH_SIZE  = 8
   const CONCURRENCY = 4
 
-  // v9: niche searches run against the WHOLE platform pool — title-filtered
-  // discovery missed stores whose name never mentions the niche. Qualification
-  // is 100% product level: each candidate's LIVE catalog must contain
-  // NICHE_MATCH_MIN+ products matching the niche's category keywords.
   const SAVED_SEARCHES = {
-    '1': { label: 'All Shopify stores (newest first)', query: 'page.domain:myshopify.com', niche: null },
-    '2': { label: 'Skincare/beauty niche',            query: 'page.domain:myshopify.com', niche: 'beauty' },
-    '3': { label: 'Jewelry niche',                     query: 'page.domain:myshopify.com', niche: 'jewelry' },
-    '4': { label: 'Pet products niche',                query: 'page.domain:myshopify.com', niche: 'pet' },
-    '5': { label: 'Fashion/clothing niche',             query: 'page.domain:myshopify.com', niche: 'fashion' },
-    '6': { label: 'Toys & games niche',                 query: 'page.domain:myshopify.com', niche: 'toys' },
-    '7': { label: 'Home & decor niche',                 query: 'page.domain:myshopify.com', niche: 'home' },
-    '8': { label: 'Electronics/gadgets niche',          query: 'page.domain:myshopify.com', niche: 'electronics' },
-  }
-  // Platform-aware menu labels: the saved searches below are written for
-// Shopify, so when the user picked Wix / Etsy / More / ALL under 🏬 Online
-// Stores the labels are rewritten ("All online stores — every platform",
-// "Jewelry — Wix") instead of still saying "Shopify". Function declarations
-// hoist, so this can sit here and be called from the /scout handler.
-function scoutSearchLabel(savedSearch, platform) {
-  const base = savedSearch.label
-  if (!platform || platform === 'shopify') return base
-  if (platform === 'all') {
-    // v12 FIX: EVERY button must read as a cross-platform search when
-    // "All online stores" is picked — never "Shopify" — and the niches
-    // must say "all platforms", not "Shopify".
-    return base.replace(/^All Shopify stores \(newest first\)/, 'All online stores — every platform (newest first)')
-               .replace(/^All Shopify stores/, 'All online stores — every platform')
-               .replace(/ niche$/, ' — all platforms')
-  }
-  if (platform === 'more') {
-    return base.replace(/^All Shopify stores \(newest first\)/, 'All online stores — any builder (newest first)')
-               .replace(/^All Shopify stores/, 'All online stores — any builder')
-               .replace(/ niche$/, ' — any builder')
-  }
-  const p = PLATFORMS[platform] || PLATFORMS.shopify
-  return base.replace(/^All Shopify stores/, `All ${p.name} stores`)
-             .replace(/ niche$/, ` — ${p.name}`)
-}
-
-  // Base niche words per category (matched against catalog titles/tags/types).
-  const NICHE_TERMS = {
-    jewelry: ['jewelry', 'jewellery', 'jewel'],
-    beauty: ['skincare', 'beauty', 'cosmetics', 'skin care'],
-    pet: ['pet', 'pets', 'dog', 'cat'],
-    fashion: ['fashion', 'clothing', 'apparel'],
-    toys: ['toys', 'games', 'toy', 'game', 'puzzle'],
-    home: ['home', 'decor', 'furniture', 'candle'],
-    electronics: ['electronics', 'gadgets', 'tech'],
-  }
-  // v9 PRODUCT-level identification: what the niche actually sells. A jewelry
-  // store's products are "Gold Hoop Earrings" / "Pendant Necklace" — they may
-  // never use the word "jewelry" anywhere, so word-matching alone starved
-  // every niche run ("0 usable of 22"). 3+ matching PRODUCTS still required.
-  const NICHE_PRODUCT_TERMS = {
-    jewelry: ['earring', 'earrings', 'necklace', 'bracelet', 'ring', 'rings', 'pendant', 'anklet', 'stud', 'studs',
-      'hoop', 'hoops', 'charm', 'charms', 'bangle', 'brooch', 'pearl', 'gemstone', 'gold', 'silver', '14k', '18k',
-      'karat', 'carat', 'choker', 'locket', 'cuff', 'tennis', 'jewel'],
-    beauty: ['serum', 'moisturizer', 'moisturiser', 'cleanser', 'toner', 'mask', 'cream', 'lotion', 'sunscreen',
-      'spf', 'retinol', 'hyaluronic', 'acne', 'foundation', 'lipstick', 'mascara', 'blush', 'concealer',
-      'eyeshadow', 'gloss', 'highlighter', 'palette', 'facial', 'beauty'],
-    pet: ['collar', 'leash', 'harness', 'bowl', 'feeder', 'treat', 'treats', 'chew', 'kennel', 'puppy', 'kitten',
-      'paw', 'dog', 'cat', 'pet', 'toy', 'toys'],
-    fashion: ['dress', 'shirt', 'hoodie', 'skirt', 'pants', 'jeans', 'jacket', 'tee', 't-shirt', 'sweater',
-      'knitwear', 'leggings', 'loungewear', 'streetwear', 'corset', 'cargo', 'blouse', 'cardigan'],
-    toys: ['plush', 'puzzle', 'figurine', 'doll', 'blocks', 'fidget', 'squishy', 'dinosaur', 'unicorn', 'slime',
-      'toy', 'toys', 'game', 'games'],
-    home: ['candle', 'candles', 'vase', 'pillow', 'blanket', 'throw', 'mug', 'lamp', 'planter', 'diffuser',
-      'coaster', 'mirror', 'rug', 'ornament', 'tray', 'basket', 'doormat', 'wall art', 'decor'],
-    electronics: ['charger', 'cable', 'headphone', 'earbuds', 'speaker', 'phone case', 'stand', 'holder',
-      'smartwatch', 'usb', 'adapter', 'power bank', 'screen protector', 'keyboard', 'mouse', 'webcam', 'gadget'],
-  }
-  // Category product keywords that apply to a given set of niche term groups
-  // (triggered when any group word overlaps the category's base words).
-  function nicheExtraTerms(nicheTerms) {
-    const flat = (nicheTerms || []).flat().map(w => w.toLowerCase())
-    const extra = []
-    for (const [key, terms] of Object.entries(NICHE_PRODUCT_TERMS)) {
-      const triggers = NICHE_TERMS[key] || []
-      if (flat.some(w => triggers.some(t => t.includes(w) || w.includes(t)))) extra.push(...terms)
-    }
-    return [...new Set(extra)]
-  }
-  function nicheTextMatches(text, nicheTerms, extraTerms) {
-    const t = String(text || '').toLowerCase()
-    if (!t) return false
-    if ((nicheTerms || []).some(g => groupMatchesText(g, text))) return true
-    return (extraTerms || []).some(w => t.includes(w))
+    '1': { label: 'All Shopify stores (newest first)', query: 'page.domain:myshopify.com' },
+    '2': { label: 'Skincare/beauty niche',            query: 'page.domain:myshopify.com AND page.title:(skincare OR beauty OR cosmetics)' },
+    '3': { label: 'Jewelry niche',                     query: 'page.domain:myshopify.com AND page.title:(jewelry OR jewellery)' },
+    '4': { label: 'Pet products niche',                query: 'page.domain:myshopify.com AND page.title:(pet OR pets OR dog OR cat)' },
+    '5': { label: 'Fashion/clothing niche',             query: 'page.domain:myshopify.com AND page.title:(fashion OR clothing OR apparel)' },
+    '6': { label: 'Toys & games niche',                 query: 'page.domain:myshopify.com AND page.title:(toys OR games OR puzzle)' },
+    '7': { label: 'Home & decor niche',                 query: 'page.domain:myshopify.com AND page.title:(home OR decor OR furniture OR candle)' },
+    '8': { label: 'Electronics/gadgets niche',          query: 'page.domain:myshopify.com AND page.title:(electronics OR gadgets OR tech)' },
   }
 
   // ── /scout month picker — limits the search to one calendar month using
@@ -278,7 +151,7 @@ function scoutSearchLabel(savedSearch, platform) {
       desc: 'Shop pages are fetched live and listing titles matched against your niche — 3+ real listings required.' },
     more:    { key: 'more', name: 'More platforms', emoji: '➕', domain: null,
       desc: 'Any builder — WooCommerce (live store API), Squarespace, BigCommerce, custom shops. The search widens beyond one platform\'s domain and the product-level check auto-detects each store\'s catalog.' },
-    all:     { key: 'all', name: 'All online stores', emoji: '🌐', domain: 'page.domain:(myshopify.com OR wixsite.com OR etsy.com)',
+    all:     { key: 'all', name: 'All platforms', emoji: '🌐', domain: '(page.domain:myshopify.com OR page.domain:wixsite.com OR page.domain:etsy.com)',
       desc: 'A mix of Shopify, Wix and Etsy candidates — each one verified with its own platform check.' },
   }
   async function getScoutPlatform(userId) {
@@ -288,19 +161,7 @@ function scoutSearchLabel(savedSearch, platform) {
     } catch { return 'shopify' }
   }
   async function setScoutPlatform(userId, key) {
-    // v12 FIX: a silent catch here used to leave the OLD platform in Redis,
-    // so the next /scout still read 'shopify' no matter what the user picked.
-    // Now a failed save is retried once, and a total failure is reported
-    // instead of silently keeping Shopify.
-    const val = PLATFORMS[key] ? key : 'shopify'
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        const r = await redis('SET', `scout:platform:${userId}`, val, 'EX', 2592000)
-        if (r && r.ok) return true
-      } catch {}
-    }
-    console.error('setScoutPlatform failed for', userId, '->', val)
-    return false
+    try { await redis('SET', `scout:platform:${userId}`, PLATFORMS[key] ? key : 'shopify', 'EX', 2592000) } catch {}
   }
   // Swap the platform domain clause into a saved-search query. Shopify is the
   // native shape (queries are written for myshopify.com); everything else
@@ -310,13 +171,7 @@ function scoutSearchLabel(savedSearch, platform) {
   function buildPlatformQuery(query, platform) {
     const p = PLATFORMS[platform] || PLATFORMS.shopify
     if (!query || !query.includes('page.domain:myshopify.com')) return query
-    if (!p.domain) {
-      // 'More platforms' = any builder. With the v9 broad niche pools the
-      // query can be EXACTLY the domain clause — stripping it would leave an
-      // empty urlscan query, so fall back to store-ish URL paths.
-      const stripped = query.replace(/page\.domain:myshopify\.com\s+AND\s+/g, '').trim()
-      return stripped || 'page.url:(/product OR /products OR /cart OR /checkout)'
-    }
+    if (!p.domain) return query.replace(/page\.domain:myshopify\.com\s+AND\s+/g, '')
     return query.replace(/page\.domain:myshopify\.com/g, p.domain)
   }
 
@@ -363,115 +218,6 @@ function scoutSearchLabel(savedSearch, platform) {
   const NICHE_MATCH_MIN = 3
 
   function sleep(ms) { return new Promise(r => setTimeout(r, ms)) }
-
-  // ── STORE COUNTRY DETECTION (v9) — the currency a storefront prints is the
-  // strongest signal it carries: £ prices → UK, ₦ → Nigeria, € → Europe…,
-  // backed up by phone prefixes, country keywords in addresses/shipping text,
-  // and the page's declared language. Returns {code,label,why} or null (no
-  // proof — callers KEEP the lead, just untagged, so a run can never be
-  // starved to zero by pages that print nothing).
-  const STORE_COUNTRY_LABELS = {
-    US: '🇺🇸 US', UK: '🇬🇧 UK', EU: '🇪🇺 Europe', NG: '🇳🇬 Nigeria', GH: '🇬🇭 Ghana', KE: '🇰🇪 Kenya',
-    ZA: '🇿🇦 South Africa', IN: '🇮🇳 India', PH: '🇵🇭 Philippines', BR: '🇧🇷 Brazil', CA: '🇨🇦 Canada',
-    AU: '🇦🇺 Australia', DE: '🇩🇪 Germany', FR: '🇫🇷 France', IT: '🇮🇹 Italy', ES: '🇪🇸 Spain', NL: '🇳🇱 Netherlands'
-  }
-  function detectStoreCountry(html, text) {
-    const t = String(text || '').slice(0, 30000)
-    const h = String(html || '')
-    // 1) printed phone prefixes (hardest to fake accidentally)
-    const phoneHits = [[/\+\s?44[\s(]/, 'UK'], [/\+\s?234[\s(]/, 'NG'], [/\+\s?233[\s(]/, 'GH'],
-      [/\+\s?254[\s(]/, 'KE'], [/\+\s?27[\s(]/, 'ZA'], [/\+\s?91[\s(]/, 'IN'], [/\+\s?63[\s(]/, 'PH'],
-      [/\+\s?55[\s(]/, 'BR'], [/\+\s?49[\s(]/, 'DE'], [/\+\s?33[\s(]/, 'FR'], [/\+\s?39[\s(]/, 'IT'],
-      [/\+\s?34[\s(]/, 'ES'], [/\+\s?31[\s(]/, 'NL'], [/\+\s?61[\s(]/, 'AU'], [/\+\s?1[\s(]/, 'US']]
-    for (const [rx, code] of phoneHits) if (rx.test(t)) return { code, label: STORE_COUNTRY_LABELS[code], why: 'phone prefix' }
-    // 2) explicit currency codes / symbols other than the ambiguous $
-    if (/£|GBP/i.test(t)) return { code: 'UK', label: STORE_COUNTRY_LABELS.UK, why: '£ / GBP prices' }
-    if (/₦/i.test(t)) return { code: 'NG', label: STORE_COUNTRY_LABELS.NG, why: '₦ naira prices' }
-    if (/€|EUR/i.test(t)) return { code: 'EU', label: STORE_COUNTRY_LABELS.EU, why: '€ / EUR prices' }
-    if (/₹/i.test(t)) return { code: 'IN', label: STORE_COUNTRY_LABELS.IN, why: '₹ rupee prices' }
-    if (/₱/i.test(t)) return { code: 'PH', label: STORE_COUNTRY_LABELS.PH, why: '₱ peso prices' }
-    if (/R\$\s?\d/.test(t)) return { code: 'BR', label: STORE_COUNTRY_LABELS.BR, why: 'R$ prices' }
-    if (/KSh/i.test(t)) return { code: 'KE', label: STORE_COUNTRY_LABELS.KE, why: 'KSh prices' }
-    if (/\bZAR\b/i.test(t)) return { code: 'ZA', label: STORE_COUNTRY_LABELS.ZA, why: 'ZAR prices' }
-    if (/A\$\s?\d|AUD/i.test(t)) return { code: 'AU', label: STORE_COUNTRY_LABELS.AU, why: 'A$ / AUD prices' }
-    if (/C\$\s?\d|CAD/i.test(t)) return { code: 'CA', label: STORE_COUNTRY_LABELS.CA, why: 'C$ / CAD prices' }
-    // 3) country keywords in addresses / shipping text
-    const kw = [[/united kingdom|england|scotland|wales/i, 'UK'], [/united states|\bUSA\b/i, 'US'],
-      [/nigeria|lagos|abuja/i, 'NG'], [/ghana|accra/i, 'GH'], [/kenya|nairobi/i, 'KE'],
-      [/south africa|cape town|johannesburg/i, 'ZA'], [/\bindia\b/i, 'IN'], [/philippines|manila/i, 'PH'],
-      [/brazil|brasil/i, 'BR'], [/canada|toronto|vancouver/i, 'CA'], [/australia|sydney|melbourne/i, 'AU'],
-      [/germany|deutschland/i, 'DE'], [/\bfrance\b/i, 'FR'], [/\bitaly\b|italia/i, 'IT'],
-      [/spain|españ/i, 'ES'], [/netherlands|nederland|holland/i, 'NL']]
-    for (const [rx, code] of kw) if (rx.test(t)) return { code, label: STORE_COUNTRY_LABELS[code], why: 'address / shipping text' }
-    // 4) page language (weakest — only fires when everything else is silent)
-    const lang = (h.match(/<html[^>]*?\slang=["']([a-z]{2})/i) || [])[1]
-    const langMap = { de: 'DE', fr: 'FR', es: 'ES', it: 'IT', nl: 'NL', pt: 'BR' }
-    if (lang && langMap[lang.toLowerCase()]) {
-      const code = langMap[lang.toLowerCase()]
-      return { code, label: STORE_COUNTRY_LABELS[code], why: `page language "${lang}"` }
-    }
-    // 5) bare $ prices — weak (US/CA/AU all use it), used only as a hint
-    if (/\$\s?\d/.test(t)) return { code: 'US', label: STORE_COUNTRY_LABELS.US, why: '$ prices (ambiguous: also CA/AU)' }
-    return null
-  }
-  // Per-user country filter for online-store searches (same idea as the hunt
-  // filter, separate key so the two flows don't fight each other).
-  // ── Store-search country filter — MULTI-SELECT (v11): tap as many
-  // countries as you like, press Done. Stored as a JSON array; the legacy
-  // single-value key is still read once. An empty list = any country, and a
-  // store passes if it provably sells to ANY of the picked countries.
-  async function getScoutCountries(userId) {
-    try {
-      const { result } = await redis('GET', `scout:countries:${userId}`)
-      if (result) {
-        const arr = JSON.parse(result)
-        if (Array.isArray(arr)) {
-          return [...new Set(arr.map(c => String(c).toUpperCase()).filter(c => STORE_COUNTRY_LABELS[c]))]
-        }
-      }
-      const { result: old } = await redis('GET', `scout:country:${userId}`)
-      const oc = String(old || '').toUpperCase()
-      return (old && STORE_COUNTRY_LABELS[oc]) ? [oc] : []
-    } catch { return [] }
-  }
-  async function setScoutCountries(userId, codes) {
-    // v12 FIX: same silent-catch bug as setScoutPlatform — a failed save
-    // used to leave the old (or no) country list in place without any sign.
-    const clean = [...new Set((codes || []).map(c => String(c).toUpperCase()).filter(c => STORE_COUNTRY_LABELS[c]))]
-    for (let attempt = 0; attempt < 2; attempt++) {
-      try {
-        if (!clean.length) {
-          await redis('DEL', `scout:countries:${userId}`)
-          await redis('DEL', `scout:country:${userId}`)
-        } else {
-          await redis('SET', `scout:countries:${userId}`, JSON.stringify(clean), 'EX', 2592000)
-        }
-        return
-      } catch {}
-    }
-    console.error('setScoutCountries failed for', userId)
-  }
-  async function toggleScoutCountry(userId, code) {
-    const cur = await getScoutCountries(userId)
-    const c = String(code || '').toUpperCase()
-    if (!STORE_COUNTRY_LABELS[c]) return cur
-    const next = cur.includes(c) ? cur.filter(x => x !== c) : [...cur, c]
-    await setScoutCountries(userId, next)
-    return next
-  }
-  // The multi-select keyboard: ✅ marks picked countries; Done launches.
-  function scoutCountryKeyboard(selected) {
-    const sel = new Set((selected || []).map(c => String(c).toUpperCase()))
-    const mk = (code, label) => ({ text: (sel.has(code) ? '✅ ' : '') + label, callback_data: `scoutcountry:${code.toLowerCase()}` })
-    return [
-      [mk('us', '🇺🇸 US'), mk('uk', '🇬🇧 UK'), mk('ng', '🇳🇬 NG'), mk('in', '🇮🇳 IN'), mk('ca', '🇨🇦 CA')],
-      [mk('gh', '🇬🇭 GH'), mk('ke', '🇰🇪 KE'), mk('za', '🇿🇦 ZA'), mk('ph', '🇵🇭 PH'), mk('de', '🇩🇪 DE')],
-      [mk('eu', '🇪🇺 Europe (€)'), mk('au', '🇦🇺 AU'), mk('br', '🇧🇷 BR'), mk('fr', '🇫🇷 FR')],
-      [{ text: '🌍 Any country (clear selection)', callback_data: 'scoutcountry:any' }],
-      [{ text: `✅ Done — start search${sel.size ? ` (${sel.size} picked)` : ''}`, callback_data: 'scoutdone' }],
-      [{ text: '✍️ More countries — type /country NG US GH', callback_data: 'countryhint' }]
-    ]
-  }
 
   // ── ANTI-BLOCK fetch: rotating UAs, one retry with backoff, and explicit
   // detection of 403/429/503 + captcha/challenge pages. Used for every
@@ -528,37 +274,6 @@ function scoutSearchLabel(savedSearch, platform) {
     return out
   }
 
-  // ── WAKE WATCH — users with unfinished work that ANY later input (or an
-  // external keep-alive ping) can resume. Members are user ids; the chat id
-  // lives in wake:chat:{uid} so pings never need a Telegram body.
-  async function watchUser(userId, chatId) {
-    try {
-      await redis('SADD', 'wake:watch', String(userId))
-      await redis('SET', `wake:chat:${userId}`, String(chatId), 'EX', '86400')
-    } catch {}
-  }
-  async function unwatchUser(userId) {
-    try {
-      await redis('SREM', 'wake:watch', String(userId))
-      await redis('DEL', `wake:chat:${userId}`)
-    } catch {}
-  }
-
-  // Shared "resume whatever is in progress" dispatcher — used by normal user
-  // pings AND by the keep-alive ping. Returns falsy when nothing to do.
-  async function resumeQueuedWork(chatId, userId, userQueue) {
-    if (userQueue.deepQ && userQueue.deepQ.started && userQueue.deepIdx < userQueue.deepQ.urls.length) {
-      return await runDeepSearchBatch(chatId, userId, userQueue)
-    }
-    if (userQueue.aiHunt && !userQueue.aiHunt.done) {
-      return await runAiHuntBatch(chatId, userId, userQueue)
-    }
-    if (!userQueue.done && (userQueue.pending.length > 0 || (userQueue.searchCtx && !userQueue.searchCtx.exhausted))) {
-      return await runBatch(chatId, userId, userQueue)
-    }
-    return false
-  }
-
   // ── AUTO-CONTINUE: keep hunting without the user sending anything. When a
   // run hits its 40s budget with work still pending, we POST to our own
   // webhook with an auto_wake marker; the next invocation resumes the saved
@@ -568,36 +283,19 @@ function scoutSearchLabel(savedSearch, platform) {
     try {
       const { result: runs } = await redis('GET', `wake:runs:${userId}`)
       const n = parseInt(runs || '0', 10) || 0
-      if (n >= 40) { await watchUser(userId, chatId); return false }
-      await redis('SET', `wake:runs:${userId}`, String(n + 1), 'EX', 1800)
+      if (n >= 15) return false
+      await redis('SET', `wake:runs:${userId}`, String(n + 1), 'EX', 900)
       const proto = String(req.headers['x-forwarded-proto'] || 'https').split(',')[0].trim()
       const host = req.headers['x-forwarded-host'] || req.headers.host || ''
       const path = String(req.url || '/api/scraper_bot.js').split('?')[0]
       const selfUrl = process.env.SCRAPER_SELF_URL || (host ? `${proto}://${host}${path}` : '')
-      if (!selfUrl) { await watchUser(userId, chatId); return false }
-      // AWAIT the self-call before this invocation responds — Vercel freezes
-      // fire-and-forget fetches the moment the response is sent, which is why
-      // auto-continue silently died and you had to type to continue. v11:
-      // retry up to 3× with backoff (one flaky fetch used to silently kill
-      // the whole loop), and ALWAYS arm the wake:watch list — so even if
-      // every self-call fails, an external pinger (SETUP.md) or ANY later
-      // message/callback can still resume the run.
-      for (let attempt = 0; attempt < 3; attempt++) {
-        try {
-          await fetch(selfUrl, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-bot-wake': '1' },
-            body: JSON.stringify({ auto_wake: true, chat_id: chatId, user_id: userId, reason, ts: Date.now() }),
-            signal: AbortSignal.timeout(9000)
-          })
-          await watchUser(userId, chatId)
-          return true
-        } catch {
-          if (attempt < 2) await sleep(1500 * (attempt + 1))
-        }
-      }
-      await watchUser(userId, chatId)
-      return false
+      if (!selfUrl) return false
+      fetch(selfUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-bot-wake': '1' },
+        body: JSON.stringify({ auto_wake: true, chat_id: chatId, user_id: userId, reason, ts: Date.now() })
+      }).catch(() => {})
+      return true
     } catch { return false }
   }
 
@@ -605,25 +303,6 @@ function scoutSearchLabel(savedSearch, platform) {
 
   let body = req.body
   if (typeof body === 'string') { try { body = JSON.parse(body) } catch { return res.status(200).send('OK') } }
-
-  // ── KEEP-ALIVE PING (cron-job.org / UptimeRobot / your own cron) ──
-  // Resumes one armed, unfinished scout / AI hunt / deep search per hit —
-  // the "something that sends the message itself" fallback for when Vercel
-  // freezes or drops the bot's own self-webhook. Does nothing (replies OK)
-  // when no run is armed.
-  if (isWakePing) {
-    try {
-      const { result: watchIds } = await redis('SMEMBERS', 'wake:watch')
-      for (const uid of (watchIds || [])) {
-        const q = await getUserQueue(String(uid))
-        const pingChat = await redis('GET', `wake:chat:${uid}`)
-        if (!pingChat) { await unwatchUser(uid); continue }
-        const resumed = await resumeQueuedWork(pingChat, String(uid), q)
-        if (resumed) return   // the resumed runner already sent the response
-      }
-    } catch (e) { console.error('keep-alive ping error:', e.message) }
-    return res.status(200).send('OK')
-  }
   if (!body) return res.status(200).send('OK')
 
   // ── AUTO-WAKE ENTRY: a continuation ping we scheduled ourselves. It arrives
@@ -755,7 +434,7 @@ function scoutSearchLabel(savedSearch, platform) {
     return !!(q && (q.awaitingReviewCap || q.awaitingCompanyList || q.awaitingMessages ||
       q.awaitingCustomQuery || q.awaitingLeadCount || q.awaitingLockedFilter ||
       q.awaitingScoutAgeGate ||
-      q.awaitingCustomDate || q.awaitingSocialFilter || q.awaitingScoutCountry || q.awaitingHuntUrl || q.wizard || q.answeringGift))
+      q.awaitingCustomDate || q.awaitingSocialFilter || q.awaitingHuntUrl || q.wizard || q.answeringGift))
   }
 
   async function saveFilteredOut(userId, list) {
@@ -793,7 +472,7 @@ function scoutSearchLabel(savedSearch, platform) {
   let ACCESS_PRICE = process.env.ACCESS_PRICE_TEXT || '$1'
   let PAY_CONTACT = process.env.PAY_CONTACT || ''     // e.g. "@zammynn" or a full payment link
   let PAYMENT_LINK = process.env.PAYMENT_LINK || ''   // legacy raw-URL env var, still honoured
-  const OWNER_SESSION_CMDS = ['/find', '/findco', '/scout', '/fresh', '/freshoff', '/scoutlist', '/autopitch', '/fb']
+  const OWNER_SESSION_CMDS = ['/find', '/findco', '/scout', '/fresh', '/freshoff', '/scoutlist', '/autopitch']
   // Of those, only these three are bounded, one-shot searches a free credit can safely
   // cover — /fresh turns on INDEFINITE background monitoring (not a search that finishes),
   // /freshoff/scoutlist/autopitch stay paid/owner-only too.
@@ -1294,45 +973,18 @@ function scoutSearchLabel(savedSearch, platform) {
       if (tier === 'byoc') payload.byoc = true
     }
     await redis('RPUSH', 'jobs:find', JSON.stringify(payload))
-    // Facebook jobs: drop this user's OLDER fb jobs from BOTH queues so a stale
-    // deferred job can never wake up later and re-trigger the "queued for your
-    // PC" message storm - every new scan starts from a single clean job.
-    if (payload.type === 'fbscrape') {
-      for (const qKey of ['jobs:find', 'jobs:find:fb']) {
-        try {
-          const { result: qJobs } = await redis('LRANGE', qKey, 0, -1)
-          const stale = (qJobs || []).filter(j => {
-            try { const d = JSON.parse(j); return d && d.type === 'fbscrape' && String(d.user_id || '') === String(userId) && String(d.job_id) !== String(payload.job_id) } catch { return false }
-          })
-          if (stale.length) {
-            const staleSet = new Set(stale)
-            const rest = (qJobs || []).filter(j => !staleSet.has(j))
-            await redis('DEL', qKey)
-            if (rest.length) await redis('RPUSH', qKey, ...rest)
-          }
-        } catch {}
-      }
-    }
     if (!ownerRunning) {
       await redis('SET', `inflight:${userId}`, JSON.stringify({ job: payload.job_id, ts: Date.now() }), 'EX', String(2 * 60 * 60))
-    }
-    // Queue visibility for EVERYONE (owner included): say exactly what was
-    // queued and which job types sit ahead of it — a stale /find job can
-    // never masquerade as the Facebook job you just posted again.
-    try {
-      const { result: queuedJobs } = await redis('LRANGE', 'jobs:find', 0, -1)
-      const qList = queuedJobs || []
-      const position = qList.length
-      const jobTypeOf = (j) => { try { const d = JSON.parse(j); return d.type || (d.city ? 'find (maps)' : 'job') } catch { return 'job' } }
-      const myType = payload.type || (payload.city ? 'find (maps)' : 'job')
+      const { result: len } = await redis('LLEN', 'jobs:find')
+      const position = parseInt(len) || 1
       if (position > 1) {
-        const ahead = qList.slice(0, -1).map(jobTypeOf)
-        const aheadTxt = ahead.length <= 4 ? ` — ahead of you: ${ahead.join(', ')}` : ` — ${ahead.length} jobs ahead of yours`
-        await send(chatId, `📥 Your ${myType} job is #${position} in line${aheadTxt}. One job runs at a time — I message you the moment EACH one starts.`)
+        await send(chatId,
+          `🔎 You're #${position} in line (${position - 1} request${position - 1 === 1 ? '' : 's'} ahead of you${description ? ' — ' + description : ''}). ` +
+          `Only one search runs at a time so results stay accurate — I'll message you the moment yours starts.`)
       } else {
-        await send(chatId, `📥 Your ${myType} job is next in line — starting within a minute or two.`)
+        await send(chatId, `🔎 You're next in line${description ? ' — ' + description : ''} — should start within a minute or two.`)
       }
-    } catch {}
+    }
     return true
   }
 
@@ -1447,53 +1099,26 @@ function scoutSearchLabel(savedSearch, platform) {
 
   const SOCIAL_HOSTS = {
     facebook: ['facebook.com'], instagram: ['instagram.com'],
-    x: ['x.com', 'twitter.com'], linkedin: ['linkedin.com'],
-    tiktok: ['tiktok.com'], youtube: ['youtube.com', 'youtu.be'],
-    pinterest: ['pinterest.com'], whatsapp: ['wa.me', 'api.whatsapp.com', 'chat.whatsapp.com']
+    x: ['x.com', 'twitter.com'], linkedin: ['linkedin.com']
   }
   const SOCIAL_PLACEHOLDERS = new Set([
     'shopify', 'shopifyplus', 'shopifydevelopers', 'yourstore', 'yourbrand',
     'username', 'yourusername', 'example', 'examples', 'test', 'testing',
     'facebook', 'instagram', 'twitter', 'x', 'linkedin', 'home', 'login'
   ])
-  // v10: stores very often link their socials protocol-relative ("//facebook.com/x")
-  // or even bare ("facebook.com/x") — the old code required http(s):// and
-  // silently missed those, which is the main reason strict-social hunts
-  // starved to ~1 lead in hundreds of checks. Normalize every form here.
   function normalizeSocialUrl(platform, raw) {
     try {
-      let cleaned = String(raw || '').replace(/[\\"'<>]+$/g, '').trim()
-      if (cleaned.startsWith('//')) cleaned = 'https:' + cleaned
-      else if (!/^https?:\/\//i.test(cleaned)) cleaned = 'https://' + cleaned.replace(/^\.+/, '')
-      // fb.com / fb.me short links are Facebook pages — normalize to facebook.com
-      if (platform === 'facebook') cleaned = cleaned.replace(/^https:\/\/(?:www\.)?(?:fb\.com|fb\.me)\//i, 'https://www.facebook.com/')
-      const u = new URL(cleaned)
-      const host = u.hostname.toLowerCase().replace(/^(www|m|mobile|web|mbasic)\./, '')
+      const u = new URL(raw.replace(/[\\"'<>]+$/g, ''))
+      const host = u.hostname.toLowerCase().replace(/^(www|m|mobile)\./, '')
       if (!SOCIAL_HOSTS[platform].includes(host)) return null
       const parts = u.pathname.split('/').filter(Boolean)
       if (platform === 'linkedin') {
         if (!['company', 'in'].includes((parts[0] || '').toLowerCase()) || !parts[1]) return null
         if (SOCIAL_PLACEHOLDERS.has(parts[1].toLowerCase())) return null
-      } else if (platform === 'whatsapp') {
-        // wa.me answers 200 even for unused numbers — keep the link; the
-        // WhatsApp app itself confirms whether the chat opens.
-        if (host === 'chat.whatsapp.com') return 'https://chat.whatsapp.com' + u.pathname
-        const digits = (u.pathname.replace(/\D/g, '') || (u.searchParams.get('phone') || '').replace(/\D/g, ''))
-        return digits.length >= 6 ? `https://wa.me/${digits}` : null
-      } else if (platform === 'tiktok') {
-        if (parts.length === 1 && /^@[a-zA-Z0-9_.-]{2,}$/.test(parts[0])) return `https://www.tiktok.com/${parts[0]}`
-        return null
-      } else if (platform === 'youtube') {
-        if (host === 'youtu.be') return `https://youtu.be${u.pathname}`
-        if (parts.length >= 2 && (parts[0].startsWith('@') || ['channel', 'c', 'user'].includes(parts[0]))) return `https://www.youtube.com${u.pathname}`
-        return null
-      } else if (platform === 'pinterest') {
-        if (parts.length >= 1 && /^[a-zA-Z0-9_.-]{2,}$/.test(parts[0]) && !['pin', 'search', 'ideas', 'topics'].includes(parts[0].toLowerCase())) return `https://www.pinterest.com/${parts.join('/')}`
-        return null
       } else {
         if (parts.length !== 1 || !/^[a-zA-Z0-9_.-]+$/.test(parts[0])) return null
         if (SOCIAL_PLACEHOLDERS.has(parts[0].toLowerCase())) return null
-        if (['sharer', 'sharer.php', 'share', 'share.php', 'intent', 'hashtag', 'explore', 'p', 'reel', 'reels', 'stories', 'plugins', 'plugin', 'like.php', 'flx', 'watch'].includes(parts[0].toLowerCase())) return null
+        if (['sharer', 'share', 'intent', 'hashtag', 'explore', 'p', 'reel', 'stories'].includes(parts[0].toLowerCase())) return null
       }
       return `https://${host}/${parts.join('/')}`
     } catch { return null }
@@ -1501,14 +1126,10 @@ function scoutSearchLabel(savedSearch, platform) {
   function extractSocials(text) {
     const socials = {}
     const patterns = {
-      facebook:  /(?:https?:)?\/\/(?:www\.|m\.|web\.)?facebook\.com\/[a-zA-Z0-9_.\-]+|(?<![\w\/@.])facebook\.com\/[a-zA-Z0-9_.\-]+|(?:https?:)?\/\/(?:www\.)?(?:fb\.com|fb\.me)\/[a-zA-Z0-9_.\-]+/gi,
-      instagram: /(?:https?:)?\/\/(?:www\.)?instagram\.com\/[a-zA-Z0-9_.\-]+|(?<![\w\/@.])instagram\.com\/[a-zA-Z0-9_.\-]+/gi,
-      x:         /(?:https?:)?\/\/(?:www\.|mobile\.)?(?:twitter|x)\.com\/[a-zA-Z0-9_.\-]+/gi,
-      linkedin:  /(?:https?:)?\/\/(?:www\.)?linkedin\.com\/(?:company|in)\/[a-zA-Z0-9_.\-]+/gi,
-      tiktok:    /(?:https?:)?\/\/(?:www\.)?tiktok\.com\/@[a-zA-Z0-9_.\-]+/gi,
-      youtube:   /(?:https?:)?\/\/(?:www\.)?(?:youtube\.com\/(?:@[a-zA-Z0-9_.\-]+|channel\/[a-zA-Z0-9_\-]+|c\/[a-zA-Z0-9_.\-]+)|youtu\.be\/[a-zA-Z0-9_\-]{6,})/gi,
-      pinterest: /(?:https?:)?\/\/(?:www\.)?pinterest\.[a-z.]+\/[a-zA-Z0-9_.\-/]+/gi,
-      whatsapp:  /(?:https?:)?\/\/(?:wa\.me\/\d+|api\.whatsapp\.com\/send\?[^"'<>\s]+|chat\.whatsapp\.com\/[a-zA-Z0-9]+)/gi,
+      facebook:  /https?:\/\/(?:www\.|m\.)?facebook\.com\/[a-zA-Z0-9_.\-]+/gi,
+      instagram: /https?:\/\/(?:www\.)?instagram\.com\/[a-zA-Z0-9_.\-]+/gi,
+      x:         /https?:\/\/(?:www\.|mobile\.)?(?:twitter|x)\.com\/[a-zA-Z0-9_.\-]+/gi,
+      linkedin:  /https?:\/\/(?:www\.)?linkedin\.com\/(?:company|in)\/[a-zA-Z0-9_.\-]+/gi,
     }
     for (const [key, pat] of Object.entries(patterns)) {
       for (const m of text.match(pat) || []) {
@@ -1552,7 +1173,6 @@ function scoutSearchLabel(savedSearch, platform) {
     } catch { return true }
   }
   async function validateSocialUrl(platform, url) {
-    if (platform === 'whatsapp') return true   // wa.me answers 200 for every number; the app confirms on open
     if (platform === 'facebook') return validateFacebookUrl(url)
     try {
       const r = await fetch(url, {
@@ -1560,7 +1180,7 @@ function scoutSearchLabel(savedSearch, platform) {
         headers: { 'User-Agent': ROTATING_UAS[Math.floor(Math.random() * ROTATING_UAS.length)] }
       })
       const finalHost = new URL(r.url || url).hostname.toLowerCase().replace(/^(www|m|mobile)\./, '')
-      if (!SOCIAL_HOSTS[platform].some(h => finalHost === h || finalHost.endsWith('.' + h))) return false
+      if (!SOCIAL_HOSTS[platform].includes(finalHost)) return false
       if ([404, 410].includes(r.status)) return false
       if ([401, 403, 429, 999].includes(r.status)) return true
       if (!r.ok) return false
@@ -1918,14 +1538,11 @@ function scoutSearchLabel(savedSearch, platform) {
     const base = url.replace(/\/$/, '')
     const homeTitle = (String(homeHtml || '').match(/<title[^>]*>([^<]+)<\/title>/i) || [])[1] || ''
     const homeMeta = (String(homeHtml || '').match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']{3,200})/i) || [])[1] || ''
-    // v9: category product keywords (earrings, necklace, serum…) on top of
-    // the raw niche words — products are how a store proves what it sells.
-    const extraTerms = nicheExtraTerms(nicheTerms)
-    out.titleMatched = nicheTextMatches(homeTitle + ' ' + homeMeta, nicheTerms, extraTerms)
+    out.titleMatched = nicheTerms.some(g => groupMatchesText(g, homeTitle + ' ' + homeMeta))
     const matchProduct = (text) => {
       if (!text || out.matches >= 8) return
       out.checked++
-      if (nicheTextMatches(text, nicheTerms, extraTerms)) {
+      if (nicheTerms.some(g => groupMatchesText(g, text))) {
         out.matches++
         if (out.samples.length < 3) out.samples.push(String(text).replace(/\s+/g, ' ').trim().slice(0, 60))
       }
@@ -2045,67 +1662,11 @@ function scoutSearchLabel(savedSearch, platform) {
     }
   }
 
-  // ── EMAIL VERIFICATION (real, not guessed) ──
-  // What we CAN prove from a serverless function without sending mail:
-  // does the domain actually run mail servers (MX / A record via free
-  // DNS-over-HTTPS), and is it a disposable provider. If the domain has
-  // mail servers, the address is deliverable; if not, it's dead. What no
-  // one can prove without mailing the person is whether the exact mailbox
-  // exists on catch-all domains — so 'verified' here means "mail server
-  // confirmed", never a guess. Results cached per domain in Redis (24h).
-  const DISPOSABLE_EMAIL_DOMAINS = new Set([
-    'mailinator.com','tempmail.com','temp-mail.org','temp-mail.io','10minutemail.com',
-    'guerrillamail.com','guerrillamail.net','yopmail.com','trashmail.com','getnada.com',
-    'dispostable.com','maildrop.cc','sharklasers.com','yomail.info','tempinbox.com',
-    'fakeinbox.com','emailondeck.com','mohmal.com','mailnesia.com','mintemail.com',
-    'throwawaymail.com','tempail.com','mailsac.com','receiveee.com','tempmailo.com',
-  ])
-  async function verifyEmail(email) {
-    const m = String(email || '').toLowerCase().match(/^([a-z0-9._%+-]+)@([a-z0-9.-]+\.[a-z]{2,})$/)
-    if (!m) return { status: 'invalid', why: 'bad format' }
-    const domain = m[2]
-    if (DISPOSABLE_EMAIL_DOMAINS.has(domain)) return { status: 'invalid', why: 'disposable provider' }
-    const cached = await redis('GET', `emailver:${domain}`)
-    if (cached === 'mx')    return { status: 'verified', why: 'mail server (MX) found' }
-    if (cached === 'nomx')  return { status: 'invalid',  why: 'domain has no mail server' }
-    if (cached === 'unk')   return { status: 'unknown',  why: 'lookup unavailable' }
-    // DNS-over-HTTPS MX lookup — dns.google first, Cloudflare fallback.
-    for (const base of ['https://dns.google/resolve', 'https://cloudflare-dns.com/dns-query']) {
-      try {
-        const hdrs = base.includes('cloudflare') ? { accept: 'application/dns-json' } : {}
-        const r  = await fetch(`${base}?name=${domain}&type=MX`, { signal: AbortSignal.timeout(4000), headers: hdrs })
-        const d  = await r.json()
-        const mx = (d.Answer || []).filter(a => a.type === 15)
-        if (mx.length || d.Status === 0) {
-          if (mx.length) {
-            await redis('SET', `emailver:${domain}`, 'mx', 'EX', 86400)
-            return { status: 'verified', why: 'mail server (MX) found' }
-          }
-          // No MX record — some domains accept mail via their A record (implicit MX)
-          const r2 = await fetch(`${base}?name=${domain}&type=A`, { signal: AbortSignal.timeout(4000), headers: hdrs })
-          const d2 = await r2.json()
-          if ((d2.Answer || []).some(a => a.type === 1)) {
-            await redis('SET', `emailver:${domain}`, 'mx', 'EX', 86400)
-            return { status: 'verified', why: 'domain accepts mail (A record)' }
-          }
-          await redis('SET', `emailver:${domain}`, 'nomx', 'EX', 86400)
-          return { status: 'invalid', why: 'domain has no mail server' }
-        }
-        if (d.Status === 3) {  // NXDOMAIN — the domain itself doesn't exist
-          await redis('SET', `emailver:${domain}`, 'nomx', 'EX', 86400)
-          return { status: 'invalid', why: 'domain does not exist' }
-        }
-      } catch { /* try next resolver */ }
-    }
-    await redis('SET', `emailver:${domain}`, 'unk', 'EX', 3600)
-    return { status: 'unknown', why: 'email check unavailable' }
-  }
-
   async function checkOneStore(url, checkCtx = {}) {
     const result = {
       url, store_name: '', email: 'no email', email_is_generic: false,
       contact_page: '', store_type: '', socials: {}, status: 'dead',
-      sslValid: null, loadSeconds: null, ageDays: null, country: null, score: 0, scoreReasons: [],
+      sslValid: null, loadSeconds: null, ageDays: null, score: 0, scoreReasons: [],
       isPasswordProtected: false
     }
     try {
@@ -2150,14 +1711,9 @@ function scoutSearchLabel(savedSearch, platform) {
         result.email = chosen
         result.email_is_generic = isGenericEmail(chosen)
         if (result.email_is_generic) result.contact_page = url.replace(/\/$/, '') + '/pages/contact'
-      }
-      // v9: when the user DEMANDS one social platform (e.g. Facebook-only),
-      // don't give up because the homepage footer didn't show it — the
-      // contact/about pages often carry the link. This was a main cause of
-      // "0 usable of 22" on strict-social runs.
-      if (!homeEmails.length || (checkCtx.requiredSocial && !result.socials[checkCtx.requiredSocial])) {
+      } else {
         const base = url.replace(/\/$/, '')
-        const fallbackPages = [base + '/pages/contact', base + '/pages/contact-us', base + '/pages/about', base + '/pages/about-us', base + '/pages/faq', base + '/policies/privacy-policy', base + '/contact', base + '/about']
+        const fallbackPages = [base + '/pages/contact', base + '/pages/contact-us', base + '/pages/about', base + '/policies/privacy-policy']
         const fallbackResults = await Promise.all(fallbackPages.map(async (pageUrl) => {
           try {
             const r = await fetch(pageUrl, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(3500) })
@@ -2170,20 +1726,17 @@ function scoutSearchLabel(savedSearch, platform) {
           if (!fallback.socials) continue
           result.socials = { ...result.socials, ...await validateSocials(fallback.socials) }
         }
-        if (!homeEmails.length) {
-          const withEmail = fallbackResults.find(r => r.emails.length > 0)
-          if (withEmail) {
-            result.email = bestEmail(withEmail.emails)
-            result.email_is_generic = isGenericEmail(result.email)
-            result.email_source = withEmail.pageUrl
-          } else {
-            const anyContactPage = fallbackResults.find(r => r.exists && r.pageUrl.includes('contact'))
-            if (anyContactPage) result.contact_page = anyContactPage.pageUrl
-          }
+        const withEmail = fallbackResults.find(r => r.emails.length > 0)
+        if (withEmail) {
+          result.email = bestEmail(withEmail.emails)
+          result.email_is_generic = isGenericEmail(result.email)
+          result.email_source = withEmail.pageUrl
+        } else {
+          const anyContactPage = fallbackResults.find(r => r.exists && r.pageUrl.includes('contact'))
+          if (anyContactPage) result.contact_page = anyContactPage.pageUrl
         }
       }
 
-      result.country = detectStoreCountry(html, htmlToVisibleText(html).slice(0, 30000))
       result.loadSeconds = await speedPromise
       result.ageDays = await agePromise
 
@@ -2192,11 +1745,6 @@ function scoutSearchLabel(savedSearch, platform) {
         result.niche = await deepNicheCheck(url, html, checkCtx.nicheTerms, checkCtx.platform || 'shopify')
       }
     } catch (e) {}
-
-    // Real email verification: MX lookup, cached per domain. Never a guess.
-    if (result.email && result.email !== 'no email') {
-      try { result.email_status = (await verifyEmail(result.email)).status } catch { result.email_status = 'unknown' }
-    }
 
     const { score, reasons } = scoreLead(result)
     result.score = score
@@ -2386,16 +1934,6 @@ function scoutSearchLabel(savedSearch, platform) {
     ], [
       B(`🗓 Sites from: ${ageLabel(age)} ▸`, `huntage:${srcKey}`)
     ]]
-  }
-
-  // Per-user FB run mode — 'pc' (default: runs on the user's own computer,
-  // safest for the FB login) or 'cloud' (GitHub Actions, needs the
-  // FB_STATE_JSON secret + ALLOW_FB_ON_GITHUB=true).
-  async function getFbRunOn(userId) {
-    try {
-      const { result } = await redis('GET', `fb:runon:${userId}`)
-      return result === 'cloud' ? 'cloud' : 'pc'
-    } catch { return 'pc' }
   }
 
   // Per-user AI Hunter filter mode — 'business' (default) drops developer
@@ -2831,10 +2369,6 @@ function scoutSearchLabel(savedSearch, platform) {
       }
     }
     if (!out.formUrl && !out.emails.length && /<form[\s>]/i.test(html)) out.formUrl = url
-    out.email_status = {}
-    for (const em of out.emails.slice(0, 3)) {
-      try { out.email_status[em] = (await verifyEmail(em)).status } catch { out.email_status[em] = 'unknown' }
-    }
     out.socials = await validateSocials(out.socials)
     return out
   }
@@ -2843,10 +2377,7 @@ function scoutSearchLabel(savedSearch, platform) {
 
   function aiLeadCard(lead, idx, showWhy = false) {
     const contactBits = []
-    if (lead.emails.length) {
-      const marked = lead.emails.map(em => em + (lead.email_status?.[em] === 'verified' ? ' ✅' : lead.email_status?.[em] === 'invalid' ? ' ❌' : ' ⚠️'))
-      contactBits.push(`📧 ${marked.join(', ')}`)
-    }
+    if (lead.emails.length) contactBits.push(`📧 ${lead.emails.join(', ')}`)
     const socialBits = Object.entries(lead.socials || {}).map(([k, v]) => `${k}: ${v}`)
     if (socialBits.length) contactBits.push(`💬 ${socialBits.join(' · ')}`)
     if (lead.formUrl) contactBits.push(`📝 form: ${lead.formUrl}`)
@@ -3029,7 +2560,6 @@ function scoutSearchLabel(savedSearch, platform) {
     const huntSrc = AI_HUNT_SOURCES[h.srcKey]
     const maxDig = huntMaxDig(huntSrc, h.age || 'newest')
     h.done = archiveExhausted || live.length >= h.want || (!h.candidates.length && (h.dig || 1) > maxDig)
-    if (h.done && !(userQueue.deepQ && userQueue.deepQ.started && userQueue.deepIdx < userQueue.deepQ.urls.length)) await unwatchUser(userId)
     const gaveUpShort = h.done && live.length < h.want
 
     // ── TOP-UP (v7.3): hunt ended short of `want` with a country filter on.
@@ -3575,7 +3105,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     if (userQueue.deepIdx >= total) {
       userQueue.deepQ = null
       userQueue.deepIdx = 0
-      if (!(userQueue.aiHunt && !userQueue.aiHunt.done)) await unwatchUser(userId)
       await saveUserQueue(userId, userQueue)
       await send(chatId, `✅ Deep search complete — ${total} full dossier${total === 1 ? '' : 's'} delivered, each with its paste-ready rebuild blueprint + pitch. Copy any blueprint into Lovable/v0 and pitch the owner.${userQueue.aiHunt && !userQueue.aiHunt.done ? '\n\n⛏ Your hunt was paused for this — send anything and it keeps digging.' : ''}`)
     } else {
@@ -3622,12 +3151,11 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
   // v8: requireNiche — niche searches demand NICHE_MATCH_MIN matching products
   // from the live catalog. If the product source itself was blocked (403/429),
   // a title-matching lead still passes but ships tagged "title-only".
-  function isUsableLead(r, includeLocked, freshDays, requiredSocial = null, requireNiche = false, countryMissFn = null) {
+  function isUsableLead(r, includeLocked, freshDays, requiredSocial = null, requireNiche = false) {
     if (r.status !== 'OK') return false
     if (r.isPasswordProtected && !includeLocked) return false
     if (!(r.email !== 'no email' || r.contact_page || Object.keys(r.socials || {}).length)) return false
     if (requiredSocial && !r.socials?.[requiredSocial]) return false
-    if (countryMissFn && countryMissFn(r)) return false
     if (requireNiche && r.niche) {
       const proven = r.niche.matches >= NICHE_MATCH_MIN
       const blockedTitleOnly = r.niche.blocked && r.niche.titleMatched
@@ -3688,69 +3216,17 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     return null
   }
 
-  // Shared launcher: takes the pending search after the LAST filter question
-  // (social → country) and actually starts the hunt. Used by the country
-  // buttons, typed country answers, and any future last-step filters.
-  async function launchScoutFromPending(chatId, userId) {
-    const userQueue = await getUserQueue(userId)
-    const search = userQueue.pendingSearch
-    userQueue.awaitingScoutCountry = false
-    userQueue.pendingSearch = null
-    await saveUserQueue(userId, userQueue)
-    if (!search) {
-      await send(chatId, 'That search expired — send /scout to start again.')
-      return res.status(200).send('OK')
-    }
-    // The multi-select picker already stored the countries when the user
-    // tapped Done (or typed them) — just read the current list.
-    const scoutCountries = await getScoutCountries(userId)
-    if (!isOwner) {
-      const scoutTier = await tierOf(userId)
-      if (!(await spendFreeCredit(chatId, scoutTier, userId))) return res.status(200).send('OK')
-    }
-    // Age gate ON → the chosen window doubles as the store-age limit:
-    // a 5-day range means only stores whose first-ever certificate falls
-    // inside those 5 days get reported. Age gate OFF → the freshness
-    // preset from the 🌱 question ("Any time" searches) applies as before.
-    const gateDays = search.ageGate ? scoutWindowDays(search.dateRange, search.month) : null
-    const scoutFresh = search.ageGate ? gateDays : (search.freshDays || null)
-    const out = await startScoutJob(chatId, userId, search.query, search.label, search.wantCount,
-      !!search.includeLocked, search.month, scoutFresh, search.dateRange || null,
-      search.requiredSocial || null, !!search.ageGate, search.platform || await getScoutPlatform(userId),
-      scoutCountries, search.nicheTerms || null)
-    // v10: remember the exact search so a wrap-up that fell short can offer
-    // one-tap filter relaxation (scoutrelax:*) without re-asking everything.
-    const q2 = await getUserQueue(userId)
-    q2.lastSearch = {
-      query: search.query, label: search.label, wantCount: search.wantCount,
-      includeLocked: !!search.includeLocked, month: search.month || null,
-      dateRange: search.dateRange || null, freshDays: scoutFresh,
-      requiredSocial: search.requiredSocial || null, ageGate: !!search.ageGate,
-      platform: search.platform || 'shopify', scoutCountries: [...scoutCountries],
-      nicheTerms: search.nicheTerms || null
-    }
-    await saveUserQueue(userId, q2)
-    return out
-  }
-
-  async function startScoutJob(chatId, userId, query, label, wantCount, includeLocked, month = null, freshDays = null, dateRange = null, requiredSocial = null, ageGate = false, platform = 'shopify', scoutCountries = null, nicheTerms = null) {
+  async function startScoutJob(chatId, userId, query, label, wantCount, includeLocked, month = null, freshDays = null, dateRange = null, requiredSocial = null, ageGate = false, platform = 'shopify') {
     const scope = dateRange ? dateRangeLabel(dateRange) : ymLabel(month)
     const ageNote = ageGate && freshDays ? ` · 🎂 store age ≤${freshDays}d ✅ enforced` : ''
     const plat = PLATFORMS[platform] || PLATFORMS.shopify
     const platNote = platform && platform !== 'shopify' ? ` · ${plat.emoji} ${plat.name}` : ''
-    // v9: niche terms come from the chosen niche preset (product-level catalog
-    // matching), NOT parsed out of a title-filtered urlscan query.
-    nicheTerms = (nicheTerms && nicheTerms.length) ? nicheTerms : extractNicheTerms(query)
+    const nicheTerms = extractNicheTerms(query)
     const requireNiche = nicheTerms.length > 0
     await redis('DEL', `wake:runs:${userId}`)   // fresh hunt → fresh auto-continue budget
-    const scoutCountryArr = [...new Set((scoutCountries || []).map(c => String(c).toUpperCase()).filter(c => STORE_COUNTRY_LABELS[c]))]
-    const countryNote = scoutCountryArr.length ? `, 🌍 ${scoutCountryArr.map(c => STORE_COUNTRY_LABELS[c]).join(' / ')}` : ''
-    await send(chatId, `🔍 Hunting for ${wantCount} leads — "${label}" (${scope}${platNote}${freshDays ? `, ≤${freshDays}d old` : ''}${ageNote}${requiredSocial ? `, must have ${requiredSocial === 'x' ? 'X' : requiredSocial[0].toUpperCase() + requiredSocial.slice(1)}` : ''}${countryNote})...\n\n` +
+    await send(chatId, `🔍 Hunting for ${wantCount} leads — "${label}" (${scope}${platNote}${freshDays ? `, ≤${freshDays}d old` : ''}${ageNote}${requiredSocial ? `, must have ${requiredSocial === 'x' ? 'X' : requiredSocial[0].toUpperCase() + requiredSocial.slice(1)}` : ''})...\n\n` +
       (requireNiche
         ? `🧪 Product-level check ON: every store must prove its niche with ${NICHE_MATCH_MIN}+ matching products from its LIVE catalog — page titles alone don't count.\n`
-        : '') +
-      (requiredSocial
-        ? `📱 Strict ${requiredSocial} filter ON: every delivered store must have a LIVE, working ${requiredSocial} page link (dead/404 links don't count). Combined with a country + freshness filter this is the strictest possible search — if the source runs dry before your count, I'll add clearly-tagged near-misses and one-tap buttons to loosen ONE filter.\n`
         : '') +
       `🔁 Auto-continue ON: I keep going on my own until ${wantCount} pass or the source runs dry — no need to ping me.\n\n` +
       `⏱️ This can take several minutes: I keep pulling stores and checking each one live — age, email, socials, page speed — until I have ${wantCount} that pass your filters.`)
@@ -3759,7 +3235,7 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
       awaitingMessages: false, messages: [], awaitingCustomQuery: false,
       label: label || '', includeLocked: !!includeLocked,
       wantCount, freshDays, requiredSocial, ageGate: !!ageGate,
-      platform, nicheTerms, requireNiche, scoutCountries: scoutCountryArr,
+      platform, nicheTerms, requireNiche,
       searchCtx: { query: applyScoutDateFilter(query, month, dateRange), searchAfter: null, exhausted: false, total: null }
     }
     await saveUserQueue(userId, userQueue)
@@ -3804,16 +3280,11 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     const includeLocked = !!userQueue.includeLocked
     const requiredSocial = userQueue.requiredSocial || null
     const requireNiche = !!userQueue.requireNiche
-    // v9 country filter — LENIENT: only a PROVABLY different country drops a
-    // store; a page that prints no currency/phones passes untagged, so the
-    // run can never be starved to zero by silent pages.
-    const scoutCountryList = [...new Set((userQueue.scoutCountries || []).map(c => String(c).toUpperCase()).filter(c => STORE_COUNTRY_LABELS[c]))]
-    const provenCountryMiss = r => scoutCountryList.length > 0 && !!r.country && !scoutCountryList.includes(r.country.code)
-    const checkCtx = { nicheTerms: userQueue.nicheTerms || null, platform: userQueue.platform || 'shopify', requiredSocial }
+    const checkCtx = { nicheTerms: userQueue.nicheTerms || null, platform: userQueue.platform || 'shopify' }
     let didWork = false
 
     while (Date.now() < deadline) {
-      const usable = userQueue.results.filter(r => isUsableLead(r, includeLocked, freshDays, requiredSocial, requireNiche, provenCountryMiss))
+      const usable = userQueue.results.filter(r => isUsableLead(r, includeLocked, freshDays, requiredSocial, requireNiche))
       if (want && usable.length >= want) break
       if (!userQueue.pending.length) {
         if (!(await pullNextCandidates(userQueue))) break
@@ -3843,7 +3314,7 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
       await saveUserQueue(userId, userQueue)
     }
 
-    const usableAll = userQueue.results.filter(r => isUsableLead(r, includeLocked, freshDays, requiredSocial, requireNiche, provenCountryMiss))
+    const usableAll = userQueue.results.filter(r => isUsableLead(r, includeLocked, freshDays, requiredSocial, requireNiche))
     const fresh = usableAll.slice(userQueue.delivered || 0).sort((a, b) => (b.score || 0) - (a.score || 0))
     const prevDelivered = (userQueue.delivered || 0)
     userQueue.delivered = usableAll.length
@@ -3851,9 +3322,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     const sourceExhausted = !userQueue.pending.length && (!userQueue.searchCtx || userQueue.searchCtx.exhausted)
     const reached = !!(want && usableAll.length >= want)
     userQueue.done = !!(reached || sourceExhausted)
-    // Scout finished for good → drop this user from the keep-alive watch list
-    // (unless an AI hunt is also still live under the same queue).
-    if (userQueue.done && !(userQueue.aiHunt && !userQueue.aiHunt.done)) await unwatchUser(userId)
 
     // Transparency: where every checked candidate went (the "checked 336,
     // saw 0" mystery gets an exact breakdown now).
@@ -3862,14 +3330,12 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     const noContactC = userQueue.results.filter(r => r.status === 'OK' && !(r.email !== 'no email' || r.contact_page || Object.keys(r.socials || {}).length)).length
     const nicheMissC = requireNiche ? userQueue.results.filter(r => r.status === 'OK' && r.niche && r.niche.matches < NICHE_MATCH_MIN && !(r.niche.blocked && r.niche.titleMatched)).length : 0
     const socialMissC = requiredSocial ? userQueue.results.filter(r => r.status === 'OK' && !r.socials?.[requiredSocial]).length : 0
-    const countryMissC = scoutCountryList.length ? userQueue.results.filter(r => r.status === 'OK' && r.country && !scoutCountryList.includes(r.country.code)).length : 0
     const breakdown = []
     if (deadC) breakdown.push(`${deadC} dead`)
     if (blockedC) breakdown.push(`${blockedC} blocked (retrying)`)
     if (noContactC) breakdown.push(`${noContactC} no contact info`)
     if (nicheMissC) breakdown.push(`${nicheMissC} niche-miss (<${NICHE_MATCH_MIN} products)`)
     if (socialMissC) breakdown.push(`${socialMissC} missing ${requiredSocial === 'x' ? 'X' : requiredSocial}`)
-    if (countryMissC) breakdown.push(`${countryMissC} wrong country (none of: ${scoutCountryList.map(c => STORE_COUNTRY_LABELS[c]).join(' / ')})`)
     const breakdownLine = breakdown.length ? ` — dropped: ${breakdown.join(', ')}` : ''
 
     let header
@@ -3877,12 +3343,12 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     else if (sourceExhausted) header = `✓ Source finished — ${usableAll.length} usable of ${userQueue.results.length} checked.${breakdownLine}`
     else header = `⏳ ${usableAll.length} of ${want} so far (checked ${userQueue.results.length}${breakdownLine}) — AUTO-CONTINUING, no need to reply.`
     if (userQueue.ageGate && freshDays) header += `\n🎂 Store age ≤ ${freshDays}d enforced — older stores dropped (see /others).`
-    if (scoutCountryList.length) header += `\n🌍 Country filter: ${scoutCountryList.map(c => STORE_COUNTRY_LABELS[c]).join(' / ')} — a store passes if it provably sells to ANY of them; unprovable ones kept. Change with /country.`
     if (userQueue.searchCtx && userQueue.searchCtx.total != null && !sourceExhausted) header += `\n📊 ${userQueue.searchCtx.total} total matches in this window.`
 
-    // One shared formatter so the batch AND the final consolidated list
-    // print identical cards.
-    const leadCard = (r, leadNum) => {
+    let reply = header
+    let leadNum = prevDelivered
+    for (const r of fresh) {
+      leadNum++
       const nameLine = r.store_name ? `${r.store_name}\n    🔗 ${r.url}` : `🔗 ${r.url}`
       // Strict social search: when the user demanded ONE platform, the lead
       // line shows that platform's link first and only it.
@@ -3893,14 +3359,10 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
       const socialsNote = socialsList ? `\n    💬 social: ${socialsList}` : ''
       const contactNote = r.contact_page ? `\n    🌐 contact page: ${r.contact_page}` : ''
       const genericNote = r.email_is_generic ? ' (generic)' : ''
-      const verMark = r.email_status === 'verified' ? ' ✅ verified'
-        : r.email_status === 'invalid' ? ' ❌ no mail server'
-        : r.email_status === 'unknown' ? ' ⚠️ unverified' : ''
-      const emailNote = r.email !== 'no email' ? `\n    📧 ${r.email}${genericNote}${verMark}` : ''
+      const emailNote = r.email !== 'no email' ? `\n    📧 ${r.email}${genericNote}` : ''
       const hotTag = r.score >= 70 ? ' 🔥' : ''
       const scoreNote = `\n    📊 score: ${r.score}${hotTag}` + (r.scoreReasons?.length ? ` (${r.scoreReasons.join(', ')})` : '')
       const ageNote = (typeof r.ageDays === 'number') ? `\n    🎂 age: ${r.ageDays}d${r.ageDays <= 30 ? ' 🔥' : ''}` : (userQueue.ageGate ? '\n    🎂 age unknown — no source could prove it' : '')
-      const countryNote = r.country ? `\n    🌍 ${r.country.label} — ${r.country.why}` : ''
       const nicheNote = r.niche && r.niche.checked
         ? `\n    🛍 niche proof: ${r.niche.matches}/${r.niche.checked} products matched via ${r.niche.method}` +
           (r.niche.samples?.length ? ` — e.g. "${r.niche.samples[0]}"` : '') +
@@ -3908,99 +3370,12 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         : ''
       const hook = auditHookLine(r)
       const hookNote = hook ? `\n    💡 ${hook}` : ''
-      return `\n\n${leadNum}. ${nameLine}${scoreNote}${ageNote}${countryNote}${nicheNote}${hookNote}${socialsNote}${contactNote}${emailNote}`
-    }
-    let reply = header
-    let leadNum = prevDelivered
-    for (const r of fresh) {
-      leadNum++
-      reply += leadCard(r, leadNum)
+      reply += `\n\n${leadNum}. ${nameLine}${scoreNote}${ageNote}${nicheNote}${hookNote}${socialsNote}${contactNote}${emailNote}`
     }
     if (!fresh.length && !userQueue.done) reply += `\n\n(The last batch didn't add any leads that pass your filters — still hunting.)`
     if (userQueue.done) reply += `\n\n────────\nSend anything to move to the message-writing step.`
-
-    // ── SOCIAL NEAR-MISS TOP-UP (v10) ──
-    // Strict-social + country + freshness can genuinely starve a run (a brand-new
-    // US store with a PROVABLE live Facebook page is rare). Instead of ending
-    // with 1 lead of 366 checked, ALSO deliver the stores that passed EVERY
-    // OTHER filter but lack the demanded social — clearly tagged — and attach
-    // one-tap buttons that rerun the same search with ONE filter loosened.
-    let topUp = []
-    const gaveUpShort = !!(userQueue.done && want && usableAll.length < want)
-    if (gaveUpShort && requiredSocial) {
-      const chosenUrls = new Set(usableAll.map(r => r.url))
-      topUp = userQueue.results.filter(r =>
-        r.status === 'OK' &&
-        !(r.isPasswordProtected && !includeLocked) &&
-        (r.email !== 'no email' || r.contact_page || Object.keys(r.socials || {}).length) &&
-        !r.socials?.[requiredSocial] &&
-        !(scoutCountryList.length && r.country && !scoutCountryList.includes(r.country.code)) &&
-        !(freshDays && typeof r.ageDays === 'number' && r.ageDays > freshDays) &&
-        !(requireNiche && r.niche && r.niche.matches < NICHE_MATCH_MIN && !(r.niche.blocked && r.niche.titleMatched)) &&
-        !chosenUrls.has(r.url)
-      ).slice(0, Math.max(want - usableAll.length, 5))
-    }
-    if (topUp.length) {
-      reply += `\n\n⚠️ NEAR-MISSES — these pass ALL your filters except ${requiredSocial} (no working ${requiredSocial} link found on the site). Included so the run isn't empty — verify by hand before pitching:`
-      for (const r of topUp) {
-        leadNum++
-        const nmLine = r.store_name ? `${r.store_name}\n    🔗 ${r.url}` : `🔗 ${r.url}`
-        const nmVer = r.email_status === 'verified' ? ' ✅' : r.email_status === 'invalid' ? ' ❌' : r.email_status === 'unknown' ? ' ⚠️' : ''
-        const nmEmail = r.email !== 'no email' ? `\n    📧 ${r.email}${r.email_is_generic ? ' (generic)' : ''}${nmVer}` : ''
-        const nmSocials = Object.keys(r.socials || {})
-        const nmSocial = nmSocials.length ? `\n    💬 has ${nmSocials.join(', ')} — but no ${requiredSocial}` : `\n    💬 no social links found at all`
-        const nmAge = (typeof r.ageDays === 'number') ? `\n    🎂 age: ${r.ageDays}d` : ''
-        const nmCountry = r.country ? `\n    🌍 ${r.country.label}` : ''
-        reply += `\n\n${leadNum}. ${nmLine}${nmAge}${nmCountry}${nmSocial}${nmEmail}`
-      }
-      reply += `\n\n👇 Or rerun the SAME search with one filter loosened:`
-    }
     await saveUserQueue(userId, userQueue)
-
-    // ── CONSOLIDATED FULL LIST ── when the run is finished, re-print EVERY
-    // store that passed the filters as one numbered list (1..N), chunked to
-    // stay under Telegram's message cap. This is the "everything it found,
-    // all in one place" recap — the same card format as the batches above.
-    if (userQueue.done && (usableAll.length || topUp.length)) {
-      // ── COMPACT LINK INDEX: every URL + email in ONE place first, so you
-      // never scroll back through batches. Near-misses included, tagged.
-      let indexMsg = `🔗 ALL FOUND LINKS — ${usableAll.length} lead${usableAll.length === 1 ? '' : 's'}${topUp.length ? ` + ${topUp.length} near-miss${topUp.length === 1 ? '' : 'es'}` : ''} (one place, no scrolling):`
-      let idxN = 0
-      const indexLine = (r, tag) => `${++idxN}. ${r.store_name ? r.store_name + ' — ' : ''}${r.url}` +
-        (r.email && r.email !== 'no email' ? ` — 📧 ${r.email}${r.email_status === 'verified' ? ' ✅' : r.email_status === 'invalid' ? ' ❌' : r.email_status === 'unknown' ? ' ⚠️' : ''}` : '') + (tag || '')
-      for (const r of usableAll) {
-        const line = '\n' + indexLine(r)
-        if ((indexMsg + line).length > 3800) { await send(chatId, indexMsg); indexMsg = '' }
-        indexMsg += line
-      }
-      for (const r of topUp) {
-        const line = '\n' + indexLine(r, '   ⚠️ near-miss')
-        if ((indexMsg + line).length > 3800) { await send(chatId, indexMsg); indexMsg = '' }
-        indexMsg += line
-      }
-      if (indexMsg.trim()) await send(chatId, indexMsg)
-      let fullList = `📋 COMPLETE LIST — every store that passed your filters (${usableAll.length} total):`
-      let listN = 0
-      for (const r of usableAll) {
-        listN++
-        const block = leadCard(r, listN)
-        if ((fullList + block).length > 3800) {
-          await send(chatId, fullList)
-          fullList = ''
-        }
-        fullList += block
-      }
-      if (fullList.trim()) await send(chatId, fullList)
-    }
-
-    const relaxKb = []
-    if (gaveUpShort) {
-      if (requiredSocial) relaxKb.push([B(`💬 Any social — drop the "${requiredSocial}" requirement`, `scoutrelax:social`)])
-      if (scoutCountryList.length) relaxKb.push([B(`🌍 Any country — drop the country filter`, `scoutrelax:country`)])
-      if (freshDays) relaxKb.push([B('🗓 Any store age — drop the freshness limit', `scoutrelax:age`)])
-    }
-    if (relaxKb.length) await sendKeyboard(chatId, reply, relaxKb)
-    else await send(chatId, reply)
+    await send(chatId, reply)
 
     // v8 AUTO-CONTINUE: budget ran out with work still queued — wake ourselves
     // instead of waiting for a user ping. Bounded by the wake:runs cap.
@@ -4199,18 +3574,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
             nav()
           ]
         }
-      case 'fb':
-        return {
-          text:
-            `<b>📘 Facebook Search</b>\n\n` +
-            `Find people, pages, or keyword posts on Facebook, filtered by country, account age and <b>recent activity</b>: only profiles that posted within the last N days — or between two dates you pick — so you know they're alive. Profiles whose posts can't be dated are kept, tagged "activity unknown".\n\n` +
-            `Runs on the PC running the daemon — it drives a real browser with your logged-in Facebook session (one-time <code>python fb_scraper.py login</code> there).`,
-          kb: [
-            [go('👤 Find people', 'fb:start:people'), go('📄 Find pages', 'fb:start:pages')],
-            [go('📝 Posts by keyword', 'fb:start:posts')],
-            nav()
-          ]
-        }
       case 'help':
         return {
           text:
@@ -4274,7 +3637,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
             [go('🗺️ Local Businesses', 'menu:local'), go('🕵️ Find Contacts', 'menu:findco')],
             [B('🇬🇧 New UK Companies', 'menu:uk'), B('🏬 Online Stores', 'menu:onlinestores')],
             [go('🤖 AI-Built Sites', 'menu:aihunter'), go('📂 My Leads', 'menu:leads')],
-            [go('📘 Facebook', 'menu:fb')],
             [B('🎁 Gifts', 'menu:gifts'), B('🧰 Tools', 'menu:tools')],
             [B('❓ How it works', 'menu:help')],
             owner ? [B('🛠 Admin', 'menu:admin')] : [B('💳 Get Access', 'run:/access')],
@@ -4438,33 +3800,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     return { text, kb }
   }
 
-  async function buildFbScreen(userId) {
-    const runon = await getFbRunOn(userId)
-    const modeBlock = runon === 'cloud'
-      ? `<b>☁️ Cloud mode ON</b> — runs on GitHub Actions, your PC can be off.\n` +
-        `One-time setup:\n` +
-        `1️⃣ On your PC: <code>python fb_scraper.py verify</code> — when it prints ✅ SESSION OK, copy the whole fb_state.json into the repo secret <code>FB_STATE_JSON</code> (Windows: <code>type fb_state.json</code> prints it)\n` +
-        `2️⃣ Secret <code>ALLOW_FB_ON_GITHUB</code> = <code>true</code>\n` +
-        `⚠️ GitHub's IP is a new device to Facebook — the session can get challenged there. If a search says the session died: re-export cookies on your PC, update the secret — or use 🖥 My PC mode.`
-      : `<b>🖥 PC mode ON</b> — runs on YOUR computer (safest for the login).\n` +
-        `• The PC must be ON with the daemon running: <code>python maps_daemon.py</code>\n` +
-        `• First time only — log in: <code>python fb_scraper.py login</code>. A Chrome window opens: type your email + password, complete any "I'm not a robot" / 2FA IN THAT WINDOW, wait until the News Feed is fully loaded, then press ENTER in the terminal.\n` +
-        `• Jobs start within ~2 min while the daemon is running.`
-    return {
-      text:
-        `<b>📘 Facebook Search</b>\n\n` +
-        `Find people, pages, or keyword posts on Facebook, filtered by country, account age and <b>recent activity</b> — only profiles that posted within the window you pick (undated profiles are kept, tagged).\n\n` +
-        `<b>Where should it run?</b>\n\n` + modeBlock,
-      kb: [
-        [B('👤 Find people', 'fb:start:people'), B('📄 Find pages', 'fb:start:pages')],
-        [B('📝 Posts by keyword', 'fb:start:posts')],
-        [B(runon === 'cloud' ? '☁️ Cloud ✅' : '☁️ Run in cloud (PC can be off)', 'fbmode:cloud'),
-         B(runon === 'pc' ? '🖥 My PC ✅' : '🖥 Run on my PC', 'fbmode:pc')],
-        [B('⬅️ Back', 'menu:main'), B('🏠 Main menu', 'menu:main')]
-      ]
-    }
-  }
-
   async function buildGiftsScreen(userId) {
     const open = (await openGiftList()).filter(g => !giftDismissed(g, userId))
     if (!open.length) {
@@ -4574,7 +3909,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
       ['start', '🏠 Open the main menu'], ['menu', '🏠 Main menu'], ['help', '❓ How this bot works'],
       ['newuk', '🇬🇧 New UK companies'], ['findco', '🕵️ Find contacts for companies'],
       ['find', '🗺️ Local businesses'], ['scout', '🛍️ Search Shopify stores'],
-      ['fb', '📘 Facebook people/pages search'],
       ['hunt', '🤖 Hunt AI-built sites'], ['check', '🔬 Deep-check one site'],
       ['fresh', '🌱 Watch for brand-new stores'], ['freshoff', '🛑 Stop watching new stores'],
       ['campaigns', '📋 Your campaigns'], ['leads', '📂 Leads by status'], ['mark', '✅ Update a lead\'s status'],
@@ -4628,10 +3962,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         else if (screenName === 'admingifts') await pushScreen(cbChat, cbMsg, await buildGiftAdminScreen())
         else if (screenName === 'stats') await pushScreen(cbChat, cbMsg, await buildStatsScreen())
         else await pushScreen(cbChat, cbMsg, adminCommandsScreen())
-        return res.status(200).send('OK')
-      }
-      if (screenName === 'fb') {
-        await pushScreen(cbChat, cbMsg, await buildFbScreen(actorId))
         return res.status(200).send('OK')
       }
       await showScreen(cbChat, cbMsg, screenName, isOwner, hasAccess)
@@ -5077,133 +4407,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         return res.status(200).send('OK')
       }
 
-      if (data.startsWith('scoutcountry:')) {
-        // v11 multi-select: tap = toggle (✅), then press Done to launch.
-        const code = data.slice('scoutcountry:'.length)
-        const q0 = await getUserQueue(cbUserId)
-        if (!q0.pendingSearch || !q0.awaitingScoutCountry) {
-          await send(cbChatId, 'That search expired — send /scout to start again.')
-          return res.status(200).send('OK')
-        }
-        if (code === 'any') await setScoutCountries(cbUserId, [])
-        else await toggleScoutCountry(cbUserId, code)
-        const sel = await getScoutCountries(cbUserId)
-        try {
-          await tgCall('editMessageReplyMarkup', {
-            chat_id: cbChatId, message_id: body.callback_query.message.message_id,
-            reply_markup: { inline_keyboard: scoutCountryKeyboard(sel) }
-          })
-        } catch {}
-        return res.status(200).send('OK')
-      }
-
-      if (data === 'fbmode:cloud' || data === 'fbmode:pc') {
-        await redis('SET', `fb:runon:${cbUserId}`, data === 'fbmode:cloud' ? 'cloud' : 'pc', 'EX', 2592000)
-        try {
-          await pushScreen(cbChatId, body.callback_query.message.message_id, await buildFbScreen(cbUserId))
-        } catch { await send(cbChatId, (await buildFbScreen(cbUserId)).text) }
-        return res.status(200).send('OK')
-      }
-
-      if (data.startsWith('fb:start:')) {
-        if (!(await gateOwnerSession(cbChatId, cbUserId, '/fb', ''))) return res.status(200).send('OK')
-        const wq = await getUserQueue(cbUserId)
-        const _ft = data.endsWith(':people') ? 'people' : data.endsWith(':posts') ? 'posts' : 'pages'
-        wq.wizard = { cmd: 'fb', ftype: _ft, step: 'query' }
-        await saveUserQueue(cbUserId, wq)
-        await send(cbChatId, _ft === 'posts'
-          ? `📝 What keyword should I search POSTS for? Type a phrase, e.g. "myshopify.com" or "new cafe opening".`
-          : `📘 What should I search for on Facebook? Type a phrase, e.g. "coffee shop owners".`)
-        return res.status(200).send('OK')
-      }
-      if (data.startsWith('fbact:') || data.startsWith('fbcount:')) {
-        const wq = await getUserQueue(cbUserId)
-        if (!wq.wizard || wq.wizard.cmd !== 'fb') {
-          await send(cbChatId, 'That search expired — open 📘 Facebook to start again.')
-          return res.status(200).send('OK')
-        }
-        if (data.startsWith('fbact:')) {
-          const choice = data.split(':')[1]
-          if (choice === 'custom') {
-            // Date-range activity filter: wizard asks for start, then end date.
-            wq.wizard.active_within = 0
-            wq.wizard.active_from = ''
-            wq.wizard.active_until = ''
-            wq.wizard.step = 'fbfrom'
-            await saveUserQueue(cbUserId, wq)
-            await send(cbChatId, `📅 Custom activity range — I'll only keep profiles whose most recent post falls between two dates.\n\nSend the START date as YYYY-MM-DD (e.g. 2026-10-01) — or "skip" for no start limit.`)
-            return res.status(200).send('OK')
-          }
-          wq.wizard.active_within = parseInt(choice) || 0
-          wq.wizard.active_from = ''
-          wq.wizard.active_until = ''
-          wq.wizard.step = 'count'
-          await saveUserQueue(cbUserId, wq)
-          await sendKeyboard(cbChatId, wq.wizard.ftype === 'posts'
-            ? `✅ Posted-when filter set. How many posts should I collect (max 40)?`
-            : `✅ Activity filter set. How many profiles should I visit (max 40)?`, [
-            [{ text: '10', callback_data: 'fbcount:10' }, { text: '20', callback_data: 'fbcount:20' }, { text: '40', callback_data: 'fbcount:40' }]
-          ])
-          return res.status(200).send('OK')
-        }
-        const max = Math.min(Math.max(parseInt(data.split(':')[1]) || 20, 1), 40)
-        const w = wq.wizard
-        wq.wizard = null
-        await saveUserQueue(cbUserId, wq)
-        const runon = await getFbRunOn(cbUserId)
-        const payload = { type: 'fbscrape', chat_id: cbChatId, query: w.query, ftype: w.ftype,
-                          country: w.country || '', min_age_years: w.min_age_years || 0,
-                          active_within: w.active_within || 0,
-                          active_from: w.active_from || '', active_until: w.active_until || '',
-                          runon, max, job_id: `fb-${Date.now()}` }
-        const label = `${w.ftype} "${w.query}"`
-        const queued = await queueJob(cbChatId, cbUserId, payload, label)
-        if (!queued) return res.status(200).send('OK')
-        const dispatched = await triggerGithubWorkflow()
-        await send(cbChatId, `✅ Facebook job posted: ${label} (max ${max}, ${runon === 'cloud' ? '☁️ cloud' : '🖥 your PC'}). ` +
-          (dispatched ? '⚡ Dispatch sent.' : '⏳ Queued.') + ' Results land here.')
-        return res.status(200).send('OK')
-      }
-
-      if (data === 'scoutdone') {
-        const q0 = await getUserQueue(cbUserId)
-        if (!q0.pendingSearch || !q0.awaitingScoutCountry) {
-          await send(cbChatId, 'That search expired — send /scout to start again.')
-          return res.status(200).send('OK')
-        }
-        return await launchScoutFromPending(cbChatId, cbUserId)
-      }
-
-      // v10: one-tap filter relaxation from a "dug short" wrap-up — reruns the
-      // SAME search with exactly one filter loosened (any social / any country /
-      // any age). Already-checked stores stay skipped; the urlscan cursor starts
-      // fresh and pages DEEPER into the index for new candidates.
-      if (data.startsWith('scoutrelax:')) {
-        const qR = await getUserQueue(cbUserId)
-        const ls = qR.lastSearch
-        if (!ls) { await send(cbChatId, 'That search has expired — send /scout to start again.'); return res.status(200).send('OK') }
-        const what = data.slice('scoutrelax:'.length)
-        const relaxed = { ...ls }
-        if (what === 'social') {
-          relaxed.requiredSocial = null
-          await send(cbChatId, `🔁 Restarting the same search with ANY social accepted…`)
-        } else if (what === 'country') {
-          relaxed.scoutCountries = []
-          await setScoutCountries(cbUserId, [])
-          await send(cbChatId, `🔁 Restarting the same search with ANY country accepted…`)
-        } else if (what === 'age') {
-          relaxed.freshDays = null
-          relaxed.ageGate = false
-          await send(cbChatId, `🔁 Restarting the same search with ANY store age accepted…`)
-        } else {
-          return res.status(200).send('OK')
-        }
-        return await startScoutJob(cbChatId, cbUserId, relaxed.query, relaxed.label, relaxed.wantCount,
-          relaxed.includeLocked, relaxed.month, relaxed.freshDays, relaxed.dateRange || null,
-          relaxed.requiredSocial || null, relaxed.ageGate, relaxed.platform || 'shopify',
-          relaxed.scoutCountries || null, relaxed.nicheTerms || null)
-      }
-
       // ── 🏬 Online Stores platform picker (Shopify / Wix / Etsy / More) ──
       if (data.startsWith('plat:')) {
         const key = data.slice('plat:'.length)
@@ -5227,13 +4430,12 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         if (!search) return res.status(200).send('OK')
         const platform = await getScoutPlatform(cbUserId)
         const query = buildPlatformQuery(search.query, platform)
-        const platPrefix = (platform && platform !== 'shopify' && platform !== 'all' && PLATFORMS[platform]) ? `${PLATFORMS[platform].emoji} ${PLATFORMS[platform].name} · ` : ''
+        const platPrefix = (platform && platform !== 'shopify' && PLATFORMS[platform]) ? `${PLATFORMS[platform].emoji} ${PLATFORMS[platform].name} · ` : ''
         const q = await getUserQueue(cbUserId)
-        const dispLabel = scoutSearchLabel(search, platform)
-        q.pendingSearch = { query, label: platPrefix + dispLabel, platform, nicheTerms: search.niche ? [NICHE_TERMS[search.niche]] : null }
+        q.pendingSearch = { query, label: platPrefix + search.label, platform }
         q.awaitingScoutMonth = true
         await saveUserQueue(cbUserId, q)
-        await sendKeyboard(cbChatId, `${platPrefix}${dispLabel}" — which month and year should I pull from?\n\nPick a window — the search index only reaches back 30 days, so older months aren't searchable.`, monthPickerKeyboard())
+        await sendKeyboard(cbChatId, `${platPrefix}${search.label}" — which month and year should I pull from?\n\nPick a window — the search index only reaches back 30 days, so older months aren't searchable.`, monthPickerKeyboard())
         return res.status(200).send('OK')
       }
 
@@ -5434,7 +4636,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     midFlowQueue.awaitingLeadCount || midFlowQueue.awaitingLockedFilter ||
     midFlowQueue.awaitingScoutMonth || midFlowQueue.awaitingFreshFilter || midFlowQueue.awaitingScoutAgeGate ||
     midFlowQueue.awaitingCustomDate || midFlowQueue.awaitingSocialFilter ||
-    midFlowQueue.awaitingScoutCountry ||
     midFlowQueue.awaitingHuntUrl || (midFlowQueue.deepQ && midFlowQueue.deepQ.started) ||
     midFlowQueue.wizard || midFlowQueue.answeringGift
   ))
@@ -5656,83 +4857,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
   if (text) {
     const wq = await getUserQueue(userId)
     if (wq.wizard) {
-      if (wq.wizard.cmd === 'fb') {
-        if (text.startsWith('/')) {
-          // a real command cancels the wizard and falls through to normal handling
-          wq.wizard = null
-          await saveUserQueue(userId, wq)
-        } else
-        if (wq.wizard.step === 'query') {
-          wq.wizard.query = text.slice(0, 80)
-          if (wq.wizard.ftype === 'posts') {
-            // Posts search: no country/age steps — jump to the posted-when picker.
-            await saveUserQueue(userId, wq)
-            await sendKeyboard(chatId, `🕒 "posted when?" — keep only posts published in:`, [
-              [{ text: '🕐 Today', callback_data: 'fbact:1' }],
-              [{ text: '🕐 Last 3 days', callback_data: 'fbact:3' }],
-              [{ text: '🕐 Last 7 days', callback_data: 'fbact:7' }],
-              [{ text: '📅 Custom date range', callback_data: 'fbact:custom' }],
-              [{ text: '♾ Any time', callback_data: 'fbact:0' }]
-            ])
-            return res.status(200).send('OK')
-          }
-          wq.wizard.step = 'country'
-          await saveUserQueue(userId, wq)
-          await send(chatId, `🌍 Country filter? Reply with a code like GB, US, NG — or "skip" for any country.`)
-          return res.status(200).send('OK')
-        } else if (wq.wizard.step === 'country') {
-          const c = text.trim().toLowerCase()
-          wq.wizard.country = (c && c !== 'skip' && /^[a-z]{2}$/.test(c)) ? c.toUpperCase() : ''
-          wq.wizard.step = 'minage'
-          await saveUserQueue(userId, wq)
-          await send(chatId, `🎂 Minimum account age in years? Reply with a number (e.g. 3) — or "skip".`)
-          return res.status(200).send('OK')
-        } else if (wq.wizard.step === 'minage') {
-          const n = parseInt(text)
-          wq.wizard.min_age_years = (!isNaN(n) && n > 0) ? n : 0
-          await saveUserQueue(userId, wq)
-          await sendKeyboard(chatId, `🕒 Recent-activity filter — only keep profiles that posted within:`, [
-            [{ text: '🟢 Last 7 days', callback_data: 'fbact:7' }],
-            [{ text: '🟡 Last 30 days', callback_data: 'fbact:30' }],
-            [{ text: '🟠 Last 90 days', callback_data: 'fbact:90' }],
-            [{ text: '📅 Custom date range', callback_data: 'fbact:custom' }],
-            [{ text: '♾ Any activity', callback_data: 'fbact:0' }]
-          ])
-          return res.status(200).send('OK')
-        } else if (wq.wizard.step === 'fbfrom') {
-          const t = text.trim()
-          if (!/^\d{4}-\d{2}-\d{2}$/.test(t) && !/^skip$/i.test(t)) {
-            await send(chatId, `Send the start date as YYYY-MM-DD (e.g. 2026-10-01) — or "skip" for no start limit.`)
-            return res.status(200).send('OK')
-          }
-          wq.wizard.active_from = /^skip$/i.test(t) ? '' : t
-          wq.wizard.step = 'fbuntil'
-          await saveUserQueue(userId, wq)
-          await send(chatId, `📅 Start date saved${wq.wizard.active_from ? ': ' + wq.wizard.active_from : ' — no start limit'}.\n\nNow the END date — the profile's most recent post must be on or before it. Send YYYY-MM-DD (e.g. 2026-11-25) — or "skip" for no end limit.`)
-          return res.status(200).send('OK')
-        } else if (wq.wizard.step === 'fbuntil') {
-          const t = text.trim()
-          if (!/^\d{4}-\d{2}-\d{2}$/.test(t) && !/^skip$/i.test(t)) {
-            await send(chatId, `Send the end date as YYYY-MM-DD — or "skip" for no end limit.`)
-            return res.status(200).send('OK')
-          }
-          const endDate = /^skip$/i.test(t) ? '' : t
-          if (endDate && wq.wizard.active_from && endDate < wq.wizard.active_from) {
-            await send(chatId, `⚠️ The end date can't be before the start date (${wq.wizard.active_from}). Send the end date again — YYYY-MM-DD — or "skip".`)
-            return res.status(200).send('OK')
-          }
-          wq.wizard.active_until = endDate
-          wq.wizard.step = 'count'
-          await saveUserQueue(userId, wq)
-          const rangeTxt = (wq.wizard.active_from || wq.wizard.active_until)
-            ? `📅 Activity range: ${wq.wizard.active_from || '…any time'} → ${wq.wizard.active_until || '…today'}. `
-            : ''
-          await sendKeyboard(chatId, `${rangeTxt}How many profiles should I visit (max 40)?`, [
-            [{ text: '10', callback_data: 'fbcount:10' }, { text: '20', callback_data: 'fbcount:20' }, { text: '40', callback_data: 'fbcount:40' }]
-          ])
-          return res.status(200).send('OK')
-        }
-      }
       if (text.startsWith('/')) {
         wq.wizard = null
         await saveUserQueue(userId, wq)
@@ -5867,35 +4991,13 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     const q = await getUserQueue(userId)
     q.awaitingMessages = false; q.awaitingReviewCap = false; q.awaitingCompanyList = false
     q.awaitingCustomQuery = false; q.awaitingLeadCount = false; q.awaitingLockedFilter = false; q.awaitingScoutMonth = false; q.awaitingFreshFilter = false; q.awaitingScoutAgeGate = false
-    q.awaitingCustomDate = false; q.awaitingSocialFilter = false; q.awaitingScoutCountry = false; q.customDate = null; q.pendingSearch = null
+    q.awaitingCustomDate = false; q.awaitingSocialFilter = false; q.customDate = null; q.pendingSearch = null
     q.awaitingHuntUrl = false; q.aiHunt = null
     q.awaitingPayContact = false; q.awaitingPayPrice = false; q.awaitingTrialSize = false
     q.answeringGift = null; q.giftDraft = null; q.awaitingStartText = false; q.awaitingBroadcast = false
-    q.pendingFindJob = null; q.pending = []; q.results = []; q.messages = []; q.wizard = null
+    q.pendingFindJob = null; q.pending = []; q.results = []; q.messages = []
     await saveUserQueue(userId, q)
     await redis('DEL', `wake:runs:${userId}`)   // /cancel also stops the auto-continue loop
-    await redis('DEL', `inflight:${userId}`)    // free the job slot too (this is what the fix doc already promised)
-    // Purge the user's jobs from BOTH queues - the PC-only FB queue
-    // (jobs:find:fb) used to keep stale Facebook jobs alive forever, which is
-    // one of the ways the "queued for your PC" message kept coming back.
-    try {
-      let removedTotal = 0
-      for (const qKey of ['jobs:find', 'jobs:find:fb']) {
-        const { result: allJobs } = await redis('LRANGE', qKey, 0, -1)
-        const mine = (allJobs || []).filter(j => { try { return String(JSON.parse(j).user_id || '') === String(userId) } catch { return false } })
-        if (mine.length) {
-          const mineSet = new Set(mine)
-          const rest = (allJobs || []).filter(j => !mineSet.has(j))
-          await redis('DEL', qKey)
-          if (rest.length) await redis('RPUSH', qKey, ...rest)
-          removedTotal += mine.length
-        }
-      }
-      if (removedTotal) {
-        await send(chatId, `🗑 Also removed ${removedTotal} of your queued job(s) from the shared queue.`)
-      }
-    } catch {}
-    await unwatchUser(userId)
     await send(chatId, '🧹 Cleared. The bot is no longer waiting for anything — old scout results and pending batches were dropped. Auto-continue stopped too.')
     return res.status(200).send('OK')
   }
@@ -6305,16 +5407,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
   }
 
   // ── /audit — view the command audit log ──
-  if (/^\/clearjobs(@\w+)?$/.test(text)) {
-    if (!isOwner) { await send(chatId, 'Owner only.'); return res.status(200).send('OK') }
-    const { result: nJobs } = await redis('LLEN', 'jobs:find')
-    const { result: nFb } = await redis('LLEN', 'jobs:find:fb')
-    await redis('DEL', 'jobs:find')
-    await redis('DEL', 'jobs:find:fb')
-    await send(chatId, `🗑 Cleared the job queues: ${parseInt(nJobs) || 0} main job(s) + ${parseInt(nFb) || 0} PC-only FB job(s) removed. Stale jobs from the broken-token era are gone; new jobs queue normally.`)
-    return res.status(200).send('OK')
-  }
-
   if (text === '/audit') {
     const { result: entries } = await redis('LRANGE', 'audit:commands', 0, 49)
     if (!entries || !entries.length) {
@@ -6389,16 +5481,11 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
 
   // ── /scout ──
   if (text === '/scout') {
-    const platform = await getScoutPlatform(userId)
-    const p = PLATFORMS[platform] || PLATFORMS.shopify
     const keyboard = Object.entries(SAVED_SEARCHES).map(([key, s]) =>
-      [{ text: scoutSearchLabel(s, platform), callback_data: `scout_${key}` }]
+      [{ text: s.label, callback_data: `scout_${key}` }]
     )
     keyboard.push([{ text: '✏️ Custom search term', callback_data: 'scout_custom' }])
-    const platNote = platform && platform !== 'shopify'
-      ? `\n\n🏬 Platform: ${p.emoji} ${p.name} — every option below searches ${platform === 'all' ? 'ALL online stores across every platform (Shopify + Wix + Etsy)' : 'stores built with ' + p.name}. Switch under 🏬 Online Stores in the menu.`
-      : ''
-    await sendKeyboard(chatId, `Which search do you want to run?${platNote}\n\n(build v12 — platform fix · email verification · all-links summary)`, keyboard)
+    await sendKeyboard(chatId, 'Which search do you want to run?', keyboard)
     return res.status(200).send('OK')
   }
 
@@ -6439,51 +5526,31 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     return res.status(200).send('OK')
   }
 
-  // ── /fb — Facebook people/pages search (same screen as the 📘 menu button) ──
-  if (/^\/fb(@\w+)?(\s|$)/.test(text)) {
-    await showScreen(chatId, null, 'fb', isOwner, hasAccess)
-    return res.status(200).send('OK')
-  }
-
-  // ── /country XX [YY ZZ...] — set country filters for BOTH hunters ──
-  // Store searches: MULTI — every code you list is accepted (a store passes
-  // if it provably sells to ANY of them). AI hunts: single — when you pass
-  // exactly one code it sets the hunt filter too; with several, hunts stay
-  // as they were (they're one-country by design).
+  // ── /country XX — set the AI-hunter country filter ──
   if (/^\/country(@\w+)?(\s|$)/.test(text)) {
     const arg = text.replace(/^\/country(@\w+)?\s*/, '').trim().toLowerCase()
-    const scoutSel = await getScoutCountries(userId)
+    const current = await getHuntCountry(userId)
     if (!arg) {
       const popular = 'NG 🇳🇬 · US 🇺🇸 · UK 🇬🇧 · IN 🇮🇳 · GH 🇬🇭 · KE 🇰🇪 · ZA 🇿🇦 · PH 🇵🇭 · DE 🇩🇪 · BR 🇧🇷 · CA 🇨🇦 · AU 🇦🇺'
       await send(chatId,
-        `🌍 Country filters right now:\n` +
-        `• 🏬 Online-store searches: ${scoutSel.length ? scoutSel.map(c => STORE_COUNTRY_LABELS[c]).join(' / ') : 'Any country'}\n` +
-        `• 🤖 AI hunts: ${(await getHuntCountry(userId)) === 'any' ? 'Any country' : COUNTRY_LABELS[(await getHuntCountry(userId)).toUpperCase()]}\n\n` +
-        `Set them with one or more codes:\n/country NG\n/country NG US GH   ← multi-select for store searches\n/country US         ← a single code also sets the AI-hunt filter\n\n` +
+        `🌍 Country filter right now: ${current === 'any' ? 'Any country' : COUNTRY_LABELS[current.toUpperCase()]}\n\n` +
+        `Set one with:\n/country NG   /country US   /country UK   /country GH …\n\n` +
         `Popular: ${popular}\n\n` +
-        `Detection uses the site's domain ending (.ng, .co.uk…), the phone numbers it prints (+234, +44…), store currency (₦ £ € R$…) and page content.\n` +
-        `/country any removes every country filter.`)
+        `Detection uses the site's domain ending (.ng, .co.uk…), the phone numbers it prints (+234, +44…) and its page content (addresses, cities, currency).\n` +
+        `/country any removes the filter. You can also tap the country buttons in any hunt menu.`)
       return res.status(200).send('OK')
     }
-    if (arg === 'any' || arg === 'all') {
-      await setScoutCountries(userId, [])
+    if (arg === 'any') {
       await redis('SET', `hunt:country:${userId}`, 'any', 'EX', 43200)
-      await send(chatId, `🌍 All country filters removed — store searches AND AI hunts scan every country again.`)
+      await send(chatId, `🌍 Country filter removed — hunts scan every country again.`)
       return res.status(200).send('OK')
     }
-    const codes = [...new Set(arg.toUpperCase().split(/[\s,]+/).filter(Boolean))]
-    const valid = codes.filter(c => STORE_COUNTRY_LABELS[c])
-    if (!valid.length) {
-      await send(chatId, `❓ Unknown country code(s) "${codes.join(' ')}". Use 2-letter codes like /country NG, /country US, /country UK — or /country any to remove the filters.`)
+    if (!COUNTRY_LABELS[arg.toUpperCase()]) {
+      await send(chatId, `❓ Unknown country code "${arg.toUpperCase()}". Use a 2-letter code like /country NG, /country US, /country UK — or /country any to remove the filter.`)
       return res.status(200).send('OK')
     }
-    await setScoutCountries(userId, valid)
-    if (valid.length === 1) await redis('SET', `hunt:country:${userId}`, valid[0].toLowerCase(), 'EX', 43200)
-    const cLbl = valid.map(c => STORE_COUNTRY_LABELS[c]).join(' / ')
-    await send(chatId,
-      `🌍 Country filter set: ${cLbl} (auto-expires after 12h).\n` +
-      `• 🏬 Online-store searches now accept ANY of these countries — matched by domain ending, phone numbers, store currency (₦, £, €, R$…) and page content.` +
-      (valid.length === 1 ? `\n• 🤖 AI hunts now also target ${COUNTRY_LABELS[valid[0]]}.` : `\n• 🤖 AI hunts stay single-country — send /country XX with one code if you want to filter them too.`))
+    await redis('SET', `hunt:country:${userId}`, arg.toLowerCase(), 'EX', 43200)
+    await send(chatId, `🌍 Country filter set: ${COUNTRY_LABELS[arg.toUpperCase()]} (auto-expires after 12h).\nFrom now on AI hunts only deliver sites that look ${COUNTRY_LABELS[arg.toUpperCase()].replace(/^\S+\s/, '')} — matched by domain ending, phone numbers and page content.`)
     return res.status(200).send('OK')
   }
 
@@ -6596,17 +5663,9 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     // ── Awaiting custom search query ──
     if (userQueue.awaitingCustomQuery) {
       const platform = await getScoutPlatform(userId)
-      const platPrefix = (platform && platform !== 'shopify' && platform !== 'all' && PLATFORMS[platform]) ? `${PLATFORMS[platform].emoji} ${PLATFORMS[platform].name} · ` : ''
+      const platPrefix = (platform && platform !== 'shopify' && PLATFORMS[platform]) ? `${PLATFORMS[platform].emoji} ${PLATFORMS[platform].name} · ` : ''
       userQueue.awaitingCustomQuery = false
-      // v9: custom niche = broad platform pool + your word matched against the
-      // live product catalog (title filtering missed most real stores).
-      const customTerm = text.trim().slice(0, 40).toLowerCase()
-      userQueue.pendingSearch = {
-        query: buildPlatformQuery('page.domain:myshopify.com', platform),
-        label: `${platPrefix}Custom: "${customTerm}"`,
-        platform,
-        nicheTerms: [[customTerm]],
-      }
+      userQueue.pendingSearch = { query: buildPlatformQuery(text, platform), label: platPrefix + 'Custom search', platform }
       userQueue.awaitingScoutMonth = true
       await saveUserQueue(userId, userQueue)
       await sendKeyboard(chatId, `${platPrefix}Custom search: "${text.slice(0, 80)}" — which month and year should I pull from?`, monthPickerKeyboard())
@@ -6748,33 +5807,25 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
         return res.status(200).send('OK')
       }
       const search = userQueue.pendingSearch
-      search.requiredSocial = requiredSocial
       userQueue.awaitingSocialFilter = false
-      userQueue.awaitingScoutCountry = true
+      userQueue.pendingSearch = null
       await saveUserQueue(userId, userQueue)
-      await sendKeyboard(chatId,
-        `✅ Social filter set: ${requiredSocial ? (requiredSocial === 'x' ? 'X' : requiredSocial[0].toUpperCase() + requiredSocial.slice(1)) + ' — required on every store' : 'any social'}` +
-        `\n\n🌍 Last filter — pick the country/countries the stores should sell to.\nTap to toggle (✅ = selected — pick as many as you like, e.g. NG + US + GH), then press Done. ` +
-        `I read the country off each page: prices (£/€/₦…), phone prefixes, language, addresses. Stores I can't place are KEPT, not dropped.`,
-        scoutCountryKeyboard(await getScoutCountries(userId)))
-      return res.status(200).send('OK')
-    }
-
-    // ── Country answer for a store search (typed instead of tapped) ──
-    if (userQueue.awaitingScoutCountry) {
-      const low = text.trim().toLowerCase()
-      if (low === 'any' || low === 'all' || low === 'none') {
-        await setScoutCountries(userId, [])
-        return await launchScoutFromPending(chatId, userId)
-      }
-      const codes = [...new Set((text.toUpperCase().match(/\b[A-Z]{2}\b/g) || []))]
-      const valid = codes.filter(c => STORE_COUNTRY_LABELS[c])
-      if (!valid.length) {
-        await send(chatId, 'Type one or more country codes like US, UK, NG, GH — or tap the buttons above and press Done. "any" = every country.')
+      if (!search) {
+        await send(chatId, 'That search expired — send /scout to start again.')
         return res.status(200).send('OK')
       }
-      await setScoutCountries(userId, valid)
-      return await launchScoutFromPending(chatId, userId)
+      if (!isOwner) {
+        const scoutTier = await tierOf(userId)
+        if (!(await spendFreeCredit(chatId, scoutTier, userId))) return res.status(200).send('OK')
+      }
+      // Age gate ON → the chosen window doubles as the store-age limit:
+      // a 5-day range means only stores whose first-ever certificate falls
+      // inside those 5 days get reported. Age gate OFF → the freshness
+      // preset from the 🌱 question ("Any time" searches) applies as before.
+      const gateDays = search.ageGate ? scoutWindowDays(search.dateRange, search.month) : null
+      const scoutFresh = search.ageGate ? gateDays : (search.freshDays || null)
+      return await startScoutJob(chatId, userId, search.query, search.label, search.wantCount,
+        !!search.includeLocked, search.month, scoutFresh, search.dateRange || null, requiredSocial, !!search.ageGate, search.platform || await getScoutPlatform(userId))
     }
 
     // ── Awaiting a URL for the AI Site Hunter deep check ──
@@ -6869,17 +5920,27 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
       return res.status(200).send('OK')
     }
 
-    // ── Resume whatever is in progress (a deep search the user started, a
-    // live AI hunt, or a scout still short of its target). Same dispatcher
-    // the keep-alive ping uses — any message or callback continues the run.
-    const resumedWork = await resumeQueuedWork(chatId, userId, userQueue)
-    if (resumedWork) return resumedWork
+    // ── Continue a deep search run the user EXPLICITLY started (button tap).
+    // A fresh offer under a hunt message is started=false and must NEVER
+    // hijack the ping — "send anything to keep hunting" stays true.
+    if (userQueue.deepQ && userQueue.deepQ.started && userQueue.deepIdx < userQueue.deepQ.urls.length) {
+      return await runDeepSearchBatch(chatId, userId, userQueue)
+    }
+
+    // ── Continue an AI Site Hunter run cut short by the time budget ──
+    if (userQueue.aiHunt && !userQueue.aiHunt.done) {
+      return await runAiHuntBatch(chatId, userId, userQueue)
+    }
+
+    // ── Continue hunting: user pinged while a scout is still short of its target ──
+    if (!userQueue.done && (userQueue.pending.length > 0 || (userQueue.searchCtx && !userQueue.searchCtx.exhausted))) {
+      return await runBatch(chatId, userId, userQueue)
+    }
 
     // Re-offer outreach collection only for users who never moved on to AI
     // hunts — once a hunt session exists, an idle ping must land on the menu,
     // never resurrect this collector (it ate hunt pings as outreach drafts).
     if (userQueue.results.length > 0 && !userQueue.awaitingMessages && userQueue.done && !userQueue.aiHunt) {
-      await unwatchUser(userId)
       const withEmail = userQueue.results.filter(r => r.email !== 'no email')
       userQueue.awaitingMessages = true
       await saveUserQueue(userId, userQueue)
@@ -6893,5 +5954,6 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
     await releaseLock(userId)
   }
 }
+
 
 
