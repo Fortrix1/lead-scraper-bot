@@ -1,9 +1,27 @@
 #!/usr/bin/env python3
 """
-fb_scraper.py - Facebook people/pages/posts scraper (v17 - notebook memory,
+fb_scraper.py - Facebook people/pages/posts scraper (v17.1 - notebook memory,
 author-page verification, fast mode, keep-awake, dialog killer).
 
 WHAT CHANGED IN THIS VERSION (read this first):
+
+  v17.1 fixes (from the 2026-12-19 01:05 run - the first run that VERIFIED
+  2 real leads through author pages, Fortrix Carios + Impactify):
+  * profile.php?id=... author links are kept INTACT. The old link-picker
+    threw away the "?id=..." part, so verified leads were saved as dead
+    "facebook.com/profile.php" links that open nothing (or worse: logged-in
+    Facebook answers that bare address with the VISITING account's own
+    profile). Author-page verification now refuses any profile.php without
+    an id, double-checks the landed page is still the requested person, and
+    treats a "content isn't available" shell as a failed check.
+  * PEOPLE list no longer prints raw card text as if it were a person's
+    name (chunks like 'hydwDBUU.comFortrix"Jimmy's Riding Santa's...' are
+    now "(unknown author)" with the card text shown separately, labeled).
+  * HONEST diagnostics: "authors identified", "dates extracted" and the url
+    buckets are now counted from every collected card (they used to count
+    only the partial path, so a good run printed 0). Cards with no
+    data-utime get a fallback relative-time label ("3m", "2h", "1d", "5w",
+    "just now") so recency is still recorded - marked approximate.
   1. POST CANDIDATE DISCOVERY REWRITTEN. The old code assumed every result
      lives in [role='article'] and that every post link matches one of a few
      strict URL shapes. Facebook often renders neither. The new collector
@@ -312,6 +330,9 @@ DIAG = {
     "notebook_skips": 0,             # cards skipped because an earlier run judged them
     "author_page_opens": 0,          # author profile/page verification visits
     "author_verified": 0,            # leads verified via their author page (count toward --max)
+    "author_verify_failed": 0,       # author visits that proved nothing (dead link, wrong profile, unavailable page)
+    "author_links_found": 0,         # unique cards carrying a usable author link
+    "cards_with_time": 0,            # unique cards with a timestamp or time label
     "popups_dismissed": 0,           # consent banners + FB dialogs auto-clicked away
 }
 
@@ -1118,7 +1139,13 @@ CARD_COLLECT_JS = r"""() => {
             if (name.length > 60 || /(see more|\u2026|\.\.\.)/i.test(name)) return null;
             if (/^(see more|like|comment|share|send|save|log in|sign up|learn more|join|view|shop now)/i.test(t)) return null;
         }
-        return {url: u.origin + path, name: name || slug};
+        // v17.1: a profile.php link's identity lives in its QUERY (?id=...).
+        // Dropping the query produced dead "facebook.com/profile.php" leads
+        // (the 2026-12-19 01:05 run saved "Fortrix Carios" with no id).
+        const finalUrl = /\/profile\.php$/.test(path)
+            ? u.origin + path + u.search
+            : u.origin + path;
+        return {url: finalUrl, name: name || slug};
     };
     const authorOf = (card) => {
         for (const sel of ["h2 a[href]", "h3 a[href]", "h4 a[href]", "strong a[href]"]) {
@@ -1175,8 +1202,15 @@ CARD_COLLECT_JS = r"""() => {
                 }
             }
         }
-        const tsLabel = tsel ? (tsel.textContent || "").trim().slice(0, 80) : null;
         const text = (card.innerText || "").slice(0, 8000);
+        let tsLabel = tsel ? (tsel.textContent || "").trim().slice(0, 80) : null;
+        if (!tsLabel) {
+            // v17.1: no [data-utime] on this card. Fall back to a standalone
+            // relative-time label ("3m", "2h", "1d", "5w", "just now") on its
+            // own text line, so recency is still recorded (approximate).
+            const lm = text.match(/(?:^|\n)\s*([0-9]{1,3}\s*(?:s|m|min|h|hr|d|w|y)\s*|just now)\s*(?=\n|$)/i);
+            if (lm) tsLabel = lm[1].trim().slice(0, 20);
+        }
         // PERMALINK RESOLUTION, in order of trust:
         //   1) the card's own timestamp anchor (verified post-specific)
         //   2) any post-shaped href inside the card
@@ -1234,7 +1268,10 @@ AUTHOR_JS = r"""() => {
             if (/\.(com|net|org|io|shop|store|site)([^a-z0-9]|$)/.test(t)) return null;
             if (name.length > 60 || /(see more|\u2026|\.\.\.)/i.test(name)) return null;
         }
-        return {url: u.origin + path, name: name || slug};
+        const finalUrl = /\/profile\.php$/.test(path)
+            ? u.origin + path + u.search
+            : u.origin + path;
+        return {url: finalUrl, name: name || slug};
     };
     for (const sel of ["h2 a[href]", "h3 a[href]", "h4 a[href]", "strong a[href]"]) {
         const r = pick(art.querySelector(sel));
@@ -2099,7 +2136,12 @@ async def scrape_posts(args, out):
                     # filtered now), the author's own page is opened once to
                     # prove the lead is real; that result COUNTS toward --max.
                     a_url = card.get("author_url")
-                    if (a_url and not date_filter_active
+                    # v17.1: never spend an author visit on a bare
+                    # profile.php link (no ?id=) - it cannot be verified.
+                    a_url_ok = bool(a_url) and not (
+                        a_url.rstrip("/").endswith("profile.php")
+                        and "id=" not in a_url)
+                    if (a_url_ok and not date_filter_active
                             and author_opens < author_open_limit):
                         author_opens += 1
                         _diag_bump("author_page_opens")
@@ -2147,10 +2189,9 @@ async def scrape_posts(args, out):
                     _diag_bump("card_only_records")
                     _diag_bump("permalink_unknown")
                     _diag_bump("unverified_keyword_matches")
-                    if rec.get("author"):
-                        _diag_bump("author_found")
-                    if rec.get("timestamp"):
-                        _diag_bump("date_found")
+                    # v17.1: author_found/date_found are now counted ONCE per
+                    # collected card after the loop - the old per-partial
+                    # bumps printed "authors identified: 0" on good runs.
                     console.print(f"  [yellow]card-only partial kept (never counted): {ident[:60]}[/yellow]")
 
                 if len(qualifying) >= max_posts or inspected >= inspect_max:
@@ -2202,6 +2243,30 @@ async def scrape_posts(args, out):
             DIAG["feed_exhausted"] = feed_exhausted
             DIAG["unique_candidates"] = len(cards)
             DIAG["post_links_matched"] = sum(1 for c in cards.values() if c.get("post"))
+            # v17.1 HONEST COUNTERS, counted once per unique collected card:
+            # author names, timestamps/time labels, and the full url bucket
+            # breakdown. The old counters only counted the partial path, so
+            # a run full of named cards printed "authors identified: 0".
+            _seen_urls = set()
+            _named = _dated = _with_author_link = 0
+            for c in cards.values():
+                if c.get("author_name"):
+                    _named += 1
+                    _diag_bump("author_found")
+                if c.get("ts") or c.get("ts_label"):
+                    _dated += 1
+                    _diag_bump("date_found")
+                if c.get("author_url"):
+                    _with_author_link += 1
+                for h in (c.get("hrefs") or [])[:100]:
+                    kind, clean = classify_link(h)
+                    _diag_bump("anchors_extracted")
+                    if clean and clean not in _seen_urls:
+                        _seen_urls.add(clean)
+                        if kind + "_urls" in DIAG:
+                            _diag_bump(kind + "_urls")
+            DIAG["author_links_found"] = _with_author_link
+            DIAG["cards_with_time"] = _dated
 
             if not cards:
                 # Facebook's virtualized search sometimes serves an empty shell
@@ -2341,19 +2406,29 @@ async def scrape_posts(args, out):
         console.print(f"  [green]- {(r.get('name') or '?')} | {r.get('url') or ''}"
                       f" | verified ({r.get('verification', 'post opened')})[/green]")
     for r in partials_u:
-        console.print(f"  [yellow]- {(r.get('author') or (r.get('text') or '')[:60] or '?')}"
+        # v17.1: never print raw card text as if it were a person's name -
+        # the 01:05 run listed chunks like 'hydwDBUU.comFortrix"Jimmy's
+        # Riding Santa's...' under PEOPLE. Unknown stays unknown; the card
+        # text is shown separately, clearly labeled as text.
+        pname = (r.get("author") or "").strip()
+        console.print(f"  [yellow]- {pname or '(unknown author)'}"
                       f" | {r.get('author_url') or '(profile link not found)'}"
                       f" | unverified partial[/yellow]")
+        if not pname:
+            snippet = re.sub(r"\s+", " ", (r.get("text") or ""))[:80]
+            if snippet:
+                console.print(f"    [yellow]card text: {snippet}...[/yellow]")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     json_path, txt_path, html_path = write_post_reports(uniq, partials_u, DIAG, out, stamp)
 
     if DIAG.get("stop_reason") == "requested_count_reached":
         console.print(f"[green]Stopped: reached the requested {max_posts} fully VERIFIED leads"
-                      f" after opening {inspected} candidates and {scrolls} scrolls.[/green]")
+                      f" (opened {inspected} posts, checked {author_opens} author pages,"
+                      f" used {scrolls} scrolls).[/green]")
     console.print(f"\n[green]Kept {len(uniq)} fully verified leads (opened posts + "
-                  f"verified author pages) after opening {inspected} candidates "
-                  f"(safety limit {inspect_max}, wanted {max_posts}).[/green]")
+                  f"verified author pages) after opening {inspected} posts and checking "
+                  f"{author_opens} author pages (safety limit {inspect_max}, wanted {max_posts}).[/green]")
     if partials_u:
         console.print(f"[yellow]{len(partials_u)} unverified card-only/date-unverified partial(s)"
                       f" saved separately - they never count toward your requested number.[/yellow]")
@@ -2445,7 +2520,10 @@ def _print_diag():
         f"no-match rejects: {d['rejected_no_keyword_match']}",
         f"notebook skips (already judged in earlier runs): {d.get('notebook_skips', 0)}"
         f"   notebook size: {d.get('notebook_cards_total', '?')} cards",
-        f"author pages: verified {d.get('author_verified', 0)} / opened {d.get('author_page_opens', 0)}",
+        f"author pages: verified {d.get('author_verified', 0)} / opened {d.get('author_page_opens', 0)}"
+        f" / failed {d.get('author_verify_failed', 0)}",
+        f"cards with author link: {d.get('author_links_found', 0)}"
+        f"   cards with time: {d.get('cards_with_time', 0)}",
         f"popups/dialogs auto-dismissed: {d.get('popups_dismissed', 0)}",
         f"rejected by filter -> date:{d['rejected_date']} country:{d['rejected_country']} "
         f"age:{d['rejected_age']} activity:{d['rejected_activity']}",
@@ -2680,15 +2758,67 @@ async def scrape(args):
 async def _verify_author_page(page, url):
     """v17: open an author's profile/Page ONCE to prove the person/page is
     real and reachable. This is NOT opening the post - keyword evidence
-    still comes from the card. Returns (visible_name, ok)."""
+    still comes from the card. Returns (visible_name, ok).
+
+    v17.1 hardening (2026-12-19 01:05 run):
+      * a profile.php link WITHOUT ?id= is refused - logged-in Facebook
+        answers it with the VISITING account's own profile, which can be
+        mistaken for a verified lead;
+      * the landed URL must still be the requested person (same id, same
+        username in the path, or a profile.php landing that carries an id);
+      * a "content isn't available" shell page is NOT a verified author."""
+    try:
+        u = urlparse(url)
+    except Exception:
+        return None, False
+    path = (u.path or "").rstrip("/")
+    is_profile_php = path.endswith("profile.php")
+    if is_profile_php and "id=" not in (u.query or ""):
+        _diag_bump("author_verify_failed")
+        return None, False
+    want_id = (parse_qs(u.query).get("id") or [""])[0] if is_profile_php else ""
+    want_slug = "" if is_profile_php else (path.rsplit("/", 1)[-1] or "").lower()
     try:
         await page.goto(url, wait_until="domcontentloaded", timeout=30000)
         await page.wait_for_timeout(1200)
         cur = (page.url or "").lower()
         if any(b in cur for b in CHALLENGE_URL_BITS) or "/login" in cur:
+            _diag_bump("author_verify_failed")
+            return None, False
+        # The landed page must still be the SAME person/page we asked for.
+        try:
+            fu = urlparse(page.url)
+            fpath = (fu.path or "").rstrip("/")
+        except Exception:
+            _diag_bump("author_verify_failed")
+            return None, False
+        if is_profile_php:
+            got_id = (parse_qs(fu.query).get("id") or [""])[0]
+            if not want_id or got_id != want_id:
+                _diag_bump("author_verify_failed")
+                return None, False
+        elif want_slug:
+            fu_has_slug = want_slug in fpath.lower()
+            fu_profile_with_id = (fpath.endswith("profile.php")
+                                  and (parse_qs(fu.query).get("id") or [""])[0])
+            if not (fu_has_slug or fu_profile_with_id):
+                _diag_bump("author_verify_failed")
+                return None, False
+        try:
+            gone = await page.evaluate(
+                "() => { const b = document.body ? document.body.innerText"
+                ".toLowerCase().slice(0, 2500) : '';"
+                " return b.includes(\"content isn't available\")"
+                " || b.includes(\"content is no longer available\")"
+                " || b.includes(\"this page isn't available\"); }")
+        except Exception:
+            gone = False
+        if gone:
+            _diag_bump("author_verify_failed")
             return None, False
         snap = await _page_snapshot(page)
         if snap["restricted"] or snap["body_len"] < 200:
+            _diag_bump("author_verify_failed")
             return None, False
         try:
             name = await page.evaluate(
@@ -2699,6 +2829,7 @@ async def _verify_author_page(page, url):
             name = None
         return (name or None), True
     except Exception:
+        _diag_bump("author_verify_failed")
         return None, False
 
 
