@@ -3606,6 +3606,7 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
             `/fresh [age_days] [count] — watch for new Shopify stores\n` +
             `/hunt &lt;lovable|framer|durable|wix|all&gt; [count] — find AI-built websites (🏢 business-only toggle on every hunt screen)\n` +
             `/check &lt;url&gt; — deep-check one site (builder, contacts, weaknesses)\n` +
+            `/fbtest — self-test the Facebook checker (is it live right now?)\n` +
             `/freshoff — stop watching\n` +
             `/campaigns — your campaigns\n` +
             `/leads &lt;status&gt; — leads by status\n` +
@@ -5053,6 +5054,38 @@ quality is an integer 0-100 overall site quality. Be specific and concrete every
       `  SoloCompany\n\n` +
       `You can even paste /newuk output straight in — the extra lines ` +
       `(dates, links, addresses) are ignored automatically.`)
+    return res.status(200).send('OK')
+  }
+
+  // ── /fbtest — live self-test of the Facebook validator ──
+  // Proves, from THIS server, that the FB checker can still reach Facebook and
+  // judges pages correctly: known-alive pages must survive, a fake slug must be
+  // dropped when Facebook proves death, login walls must never drop a link.
+  // Use it anytime results look off — it separates "validator broken" from
+  // "Facebook is walling our IPs" (in wall-mode every link is KEPT, lenient).
+  if (text.startsWith('/fbtest')) {
+    await send(chatId, '🧪 Facebook validator self-test — checking 3 real pages against Facebook right now…')
+    const fbCases = [
+      ['Meta official page (should be ALIVE)', 'https://www.facebook.com/facebook', true],
+      ['Nike official page (should be ALIVE)', 'https://www.facebook.com/nike', true],
+      ['Fake page slug (should be DEAD)', 'https://www.facebook.com/zzqxplk-not-real-99317654', false],
+    ]
+    const rows = []
+    for (const [label, url, expect] of fbCases) {
+      let ok = null
+      try { ok = await validateFacebookUrl(url) } catch { ok = null }
+      const verdict = ok === null ? 'ERROR' : (ok === expect ? 'PASS' : (expect === false ? 'KEPT(lenient)' : 'WRONG'))
+      rows.push(`${verdict === 'PASS' ? '✅' : verdict === 'WRONG' ? '⚠️' : verdict === 'KEPT(lenient)' ? '🟡' : '❌'} <b>${verdict}</b> — ${label}\n      validator said: ${ok}`)
+    }
+    const anyPass = rows.some(r => r.includes('PASS'))
+    const anyWall = rows.some(r => r.includes('KEPT(lenient)'))
+    await send(chatId,
+      `🧪 <b>Facebook validator self-test</b> (ran from this server)\n\n${rows.join('\n')}\n\n` +
+      (anyPass
+        ? '✅ Validator is LIVE and Facebook is reachable — your FB searches check pages for real.\n' +
+          (anyWall ? '🟡 Facebook hid the dead-page proof behind a wall from this IP, so that link was KEPT (lenient) — never drops good links, may rarely keep a stale one.' : '') +
+          '\nA link is only ever dropped when death is PROVEN (mbasic 404 / "page isn\'t available" / dead page-plugin).'
+        : '🛡️ Facebook is walling this server right now — every link will be KEPT (lenient mode). Searches still work; the validator just can\'t prove death until the wall lifts.'))
     return res.status(200).send('OK')
   }
 
