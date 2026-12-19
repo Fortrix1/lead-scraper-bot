@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 fb_scraper.py - Facebook people/pages/posts scraper (v17 - notebook memory,
-author-page verification, faster scrolls, honest diagnostics + exit codes).
+author-page verification, fast mode, keep-awake, dialog killer).
 
 WHAT CHANGED IN THIS VERSION (read this first):
   1. POST CANDIDATE DISCOVERY REWRITTEN. The old code assumed every result
@@ -98,49 +98,39 @@ WHAT CHANGED IN THIS VERSION (read this first):
       card-only partials vs verified keyword matches vs verified date
       matches vs fully qualifying results.
 
-  v17 (this fix - answers to your three complaints):
-    * "IT OPENS THE SAME THINGS AGAIN AND AGAIN" -> NOTEBOOK. Every candidate
-      (opened, partial, skipped or no-match) is written to a local SQLite
-      notebook (fb_notebook.sqlite) with a STABLE identity: the real post URL
-      when one exists (reels), otherwise author + timestamp-label + the first
-      120 characters of text (the old full-text hash changed whenever 'See
-      more' expanded differently, which is why repeats slipped through).
-      Next runs SKIP what they already checked and say so on screen:
-      "skip (notebook: partial, seen 2026-12-17)". Inspect it with
-      `python fb_scraper.py notebook`, wipe it with `--clear`, or bypass it
-      for one run with `--fresh-run`.
-    * "IT NEVER GETS THE PEOPLE WHO POST" -> AUTHOR-PAGE VERIFY. When a card
-      that MATCHES your keyword shows a real profile link for its author, the
-      bot opens THAT author's page (budget: --author-open-max, default 3),
-      checks the visible name, reads their recent activity for an approx
-      date, and returns a verified PEOPLE result with your keyword evidence.
-      Hashtag links (/hashtag/...) and junk labels like "photo" are no
-      longer mistaken for author profiles - that bug is why your PEOPLE list
-      showed "GlowCare Studio | facebook.com/hashtag/holidaybaking".
-    * "IT'S TOO SLOW" -> (1) the timestamp click now only fires on cards that
-      actually HAVE a clickable control (21 of 21 cards in your last run had
-      none - the old code still tried), it watches 2s instead of ~5s, and it
-      never fires for cards that did not match the keyword; (2) scroll waits
-      adapt: as soon as new content lands the run continues (0.5s polls, 3s
-      cap) instead of a fixed 2-3.5s sleep; (3) no-match cards are recorded
-      in the notebook and never re-processed in later runs.
-    * WHAT WAS IN THE SECOND TAB? A card's OWN REAL LINK. Facebook gives
-      Reel cards a true /reel/<id>/ address, so the "card has a real post
-      link" opener fires for them. Normal post cards only have session-only
-      "fp:" tokens and hashtag/text links are never opened. v17 adds two
-      more honest ways through: the in-page dialog extract (when a timestamp
-      click shows the post without navigating) and the author-page verify.
-    * Approx dates: when a card has no [data-utime], the visible label
-      ("3m", "2h", "December 15 at 7:04 PM") is parsed into an approx date,
-      stored clearly as approximate - never passed off as exact.
-    * Link-only keyword matches (keyword found in a LINK destination, not in
-      the post text) still count but are now labeled "link-evidence" with a
-      visible lower-confidence warning.
+  v17 (this fix) - the "0 opened / same posts again / slow" fixes:
+    * NOTEBOOK MEMORY (fb_notebook.json). Every card judged - no-match,
+      saved partial, or delivered lead - is remembered with a date. Later
+      runs print "skip (notebook: ...)" and never spend time on that card
+      again. Delete the file to make the bot forget everything.
+    * AUTHOR-PAGE VERIFICATION. Facebook hides post permalinks on most
+      search cards (the root cause of "0 opened"). When a card carries a
+      REAL author link, the author's own page is opened once to prove the
+      lead is real - that result COUNTS toward --max (verification:
+      "author_profile"). Cards with no author link stay clearly-labeled
+      partials, as before.
+    * AUTHOR-LINK POLLUTION FIXED. /hashtag/... and /photo... links were
+      saved as the author's profile page (the "GlowCare Studio |
+      facebook.com/hashtag/holidaybaking" result), so profile checks
+      wasted every attempt on fake links. The JS skip-list is now
+      generated from Python's EXCLUDED_SLUGS (they can never drift apart
+      again) and anchor-text quality checks reject sentence fragments,
+      URLs and UI labels.
+    * KEEP-AWAKE. While scraping, Windows is asked not to sleep - no more
+      "sleep mode" notification freezing the run mid-scrape (the bot can
+      never click OS-level popups; preventing them is the only fix).
+    * DIALOG KILLER. Consent banners AND Facebook in-page "OK"-style
+      dialogs are auto-clicked away (400ms probes, not 1500ms - the old
+      timeouts silently cost up to ~8s per call).
+    * FASTER: shorter pauses everywhere (scroll 1.2-2.0s instead of
+      2-3.5s, per-open 0.8-1.4s, timestamp-click probe 1.6s max, see-more
+      0.5s), the author fallback only looks at the first 8 anchors of a
+      card, and notebook skips happen BEFORE any See More clicks.
+    * CLEAN Ctrl+C: the scary "I/O operation on closed pipe" tracebacks
+      after Ctrl+C are gone (ResourceWarning filtered + os._exit after
+      flushing - they were harmless noise from asyncio teardown).
 
 Usage:
-  python fb_scraper.py notebook                 # what the bot already knows
-  python fb_scraper.py notebook --clear         # forget everything
-  python fb_scraper.py scrape ... --fresh-run   # one run that ignores the notebook
   python fb_scraper.py login                     # log in manually (browser window)
   python fb_scraper.py login --cookies cookies.json
       # import a Cookie-Editor export from your NORMAL browser instead of
@@ -160,7 +150,7 @@ Activity filters (all keep profiles whose posts can't be dated, tagged):
                            the stricter of the two wins)
   --posted-until DATE      most recent post on/before YYYY-MM-DD
 """
-import argparse, asyncio, csv, hashlib, json, os, random, re, sqlite3, sys, time
+import argparse, asyncio, csv, hashlib, json, os, random, re, sys, time, warnings
 import html as htmlmod
 from difflib import SequenceMatcher
 from urllib.parse import quote_plus, urlparse, parse_qs, unquote
@@ -179,6 +169,34 @@ if sys.platform == "win32":
             _stream.reconfigure(errors="replace")
         except Exception:
             pass
+
+
+warnings.filterwarnings("ignore", category=ResourceWarning)
+
+
+# ── v17: keep the PC awake while scraping (Windows) ──
+# Windows can pop a "going to sleep" notification and actually sleep the PC
+# mid-run. The bot can never click OS-level popups (Playwright only sees the
+# web page), so the only real fix is asking Windows not to sleep while the
+# scraper runs: ES_CONTINUOUS | ES_SYSTEM_REQUIRED | ES_DISPLAY_REQUIRED.
+def _keep_awake_on():
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000003)
+    except Exception:
+        pass
+
+
+def _keep_awake_off():
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.kernel32.SetThreadExecutionState(0x80000000)
+    except Exception:
+        pass
 
 
 def _print_line(text):
@@ -224,9 +242,14 @@ EXCLUDED_SLUGS = {
     "messages", "friends", "reels", "stories", "hashtag", "policies",
     "privacy", "places", "jobs", "ads", "business", "about", "lite",
     "mobile", "logout", "confirm", "checkpoint", "two_step", "error",
-    # v17: junk "authors" seen in your PEOPLE list - a bare /photo link is
-    # a photo viewer, NOT a person named "photo"
-    "photo", "reel", "story", "video", "live", "feed", "people",
+    # v17: these slugs poisoned AUTHOR links - a hashtag link or a photo
+    # viewer link was saved as the author's profile page, so profile checks
+    # wasted every attempt on a fake link ("GlowCare Studio | facebook.com/
+    # hashtag/holidaybaking" in the 2026-12-19 run).
+    "photo", "photo.php", "video", "video.php", "reel", "permalink.php",
+    "story.php", "photo_job", "gp", "media", "set", "public", "people",
+    "directory", "topics", "legal", "cookies", "developer", "tools",
+    "facebook", "fb", "m", "web",
 }
 
 CONSENT_BUTTONS = [
@@ -285,172 +308,16 @@ DIAG = {
     "unverified_date_kept": 0,         # opened post had no verifiable timestamp while a date filter was on
     "verified_date_matches": 0,        # opened post whose timestamp VERIFIES inside the selected range
     "partial_results": 0,            # unverified partials saved (never counted toward --max)
-    # v17: notebook + author-page verify + click/diag accounting
-    "notebook_skips": 0,             # cards skipped because an earlier run checked them
-    "card_expansions_skipped": 0,    # see-more passes skipped (card already gone)
-    "reels_skipped": 0,              # reels/posts skipped via the notebook
-    "authors_from_text": 0,          # author names read from card text (no profile link)
-    "approx_dates": 0,               # dates parsed from visible labels ("3m", "Dec 15")
-    "time_click_fired": 0, "time_click_opened": 0, "time_click_no_nav": 0,
-    "time_click_no_control": 0, "time_click_card_gone": 0, "fresh_sids": 0,
-    "dialogs_detected": 0, "dialogs_opened_permalink": 0, "dialogs_text_only": 0,
-    "profile_verify_attempted": 0, "profile_verify_opened": 0,
-    "profile_verify_limit": 0, "qualifying_people": 0,
+    # v17
+    "notebook_skips": 0,             # cards skipped because an earlier run judged them
+    "author_page_opens": 0,          # author profile/page verification visits
+    "author_verified": 0,            # leads verified via their author page (count toward --max)
+    "popups_dismissed": 0,           # consent banners + FB dialogs auto-clicked away
 }
 
 
 def _diag_bump(key, n=1):
     DIAG[key] = DIAG.get(key, 0) + n
-
-
-# ------------------------------------------------------------------
-# v17 NOTEBOOK (SQLite): remembers EVERY candidate ever seen - opened,
-# partial, skipped or no-match - so the next run never re-checks the same
-# things again. This is the fix for "it doesn't take note of posts it skips,
-# so it comes back and checks them again".
-# ------------------------------------------------------------------
-NOTEBOOK_FILE = Path(__file__).resolve().parent / "fb_notebook.sqlite"
-
-# statuses that mean "already fully handled - do not spend time again"
-NOTEBOOK_DONE_STATUSES = ("opened_verified", "opened_linkmatch", "opened_rejected",
-                          "author_verified", "no_match", "outside_date_range")
-
-
-def nb_connect():
-    conn = sqlite3.connect(str(NOTEBOOK_FILE))
-    conn.execute("""CREATE TABLE IF NOT EXISTS posts(
-        key TEXT PRIMARY KEY,
-        kind TEXT, post_url TEXT, author_name TEXT, author_url TEXT,
-        text_head TEXT, ts_label TEXT, approx_date TEXT,
-        status TEXT, reject_reason TEXT,
-        match_type TEXT, match_evidence TEXT,
-        first_seen TEXT, last_seen TEXT, runs_seen INTEGER DEFAULT 1,
-        last_run_id TEXT)""")
-    return conn
-
-
-def nb_lookup(conn, key):
-    if not conn or not key:
-        return None
-    try:
-        cur = conn.execute("SELECT * FROM posts WHERE key=?", (key,))
-        row = cur.fetchone()
-        if not row:
-            return None
-        cols = [d[0] for d in cur.description]
-        return dict(zip(cols, row))
-    except Exception:
-        return None
-
-
-def nb_record(conn, key, **fields):
-    """Insert or update one entry. Every encounter refreshes last_seen and
-    bumps runs_seen, so `notebook --show` can expose anything that keeps
-    coming back under slightly different text (which would mean the stable
-    key needs tuning)."""
-    if not conn or not key:
-        return
-    now = datetime.now(LAGOS).strftime("%Y-%m-%d %H:%M:%S")
-    try:
-        conn.execute(
-            """INSERT INTO posts(key, kind, post_url, author_name, author_url,
-                 text_head, ts_label, approx_date, status, reject_reason,
-                 match_type, match_evidence, first_seen, last_seen, runs_seen,
-                 last_run_id)
-               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)
-               ON CONFLICT(key) DO UPDATE SET
-                 status=excluded.status,
-                 reject_reason=COALESCE(excluded.reject_reason, posts.reject_reason),
-                 match_type=COALESCE(excluded.match_type, posts.match_type),
-                 match_evidence=COALESCE(excluded.match_evidence, posts.match_evidence),
-                 author_name=COALESCE(excluded.author_name, posts.author_name),
-                 author_url=COALESCE(excluded.author_url, posts.author_url),
-                 post_url=COALESCE(excluded.post_url, posts.post_url),
-                 approx_date=COALESCE(excluded.approx_date, posts.approx_date),
-                 ts_label=COALESCE(excluded.ts_label, posts.ts_label),
-                 last_seen=excluded.last_seen,
-                 runs_seen=posts.runs_seen+1,
-                 last_run_id=excluded.last_run_id""",
-            (key, fields.get("kind"), fields.get("post_url"),
-             fields.get("author_name"), fields.get("author_url"),
-             fields.get("text_head"), fields.get("ts_label"),
-             fields.get("approx_date"), fields.get("status"),
-             fields.get("reject_reason"), fields.get("match_type"),
-             fields.get("match_evidence"), now, now,
-             fields.get("last_run_id")))
-        conn.commit()
-    except Exception:
-        try:
-            conn.rollback()
-        except Exception:
-            pass
-
-
-def stable_card_key(card):
-    """A key that STAYS THE SAME between runs:
-      - a real permalink when we have one (reels, shared posts, photos):
-        the URL with query/fragment stripped;
-      - otherwise author + epoch timestamp (when Facebook exposes one) + the
-        FIRST 120 characters of
-        normalized text. (The old identity hashed the WHOLE text, so the
-        same card got a different fingerprint whenever 'See more' expanded
-        differently - that is exactly why the same Reel was re-opened.)"""
-    post = card.get("post") or card.get("ts_href")
-    if post and is_post_link(post):
-        p = post.split("#")[0].split("?")[0].rstrip("/")
-        return "url:" + p.lower()
-    name = _norm_text(card.get("author_name") or "")
-    head = _norm_text(card.get("text") or "")[:120]
-    # IMPORTANT: use only the epoch timestamp when Facebook actually exposes
-    # one. The visible LABEL ("3m", "2h") is relative - it changes every time
-    # you re-run, so putting it in the key would make the notebook miss every
-    # repeat (exactly the bug you kept seeing).
-    ts = card.get("ts") or ""
-    if not head:
-        return None
-    h = hashlib.sha1(f"{name}|{ts}|{head}".encode("utf-8", "ignore")).hexdigest()[:16]
-    return "fp2:" + h
-
-
-def notebook_cmd(args):
-    """`python fb_scraper.py notebook` - show what the bot already knows."""
-    if getattr(args, "clear", False):
-        try:
-            NOTEBOOK_FILE.unlink()
-            console.print(f"[green]Notebook cleared ({NOTEBOOK_FILE} removed).[/green]")
-        except FileNotFoundError:
-            console.print("[yellow]No notebook file found - nothing to clear.[/yellow]")
-        except Exception as e:
-            console.print(f"[red]Could not clear notebook: {e}[/red]")
-        return 0
-    if not NOTEBOOK_FILE.exists():
-        console.print("[yellow]No notebook yet - run a scrape first.[/yellow]")
-        return 0
-    conn = nb_connect()
-    try:
-        total = conn.execute("SELECT COUNT(*) FROM posts").fetchone()[0]
-        console.print(f"[bold]Notebook: {NOTEBOOK_FILE}[/bold]  ({total} entries)")
-        rows = conn.execute("SELECT status, COUNT(*) FROM posts "
-                            "GROUP BY status ORDER BY 2 DESC").fetchall()
-        for st, n in rows or []:
-            console.print(f"  {st}: {n}")
-        limit = max(1, int(getattr(args, "limit", 25) or 25))
-        recent = conn.execute(
-            "SELECT key, status, author_name, post_url, first_seen, last_seen, runs_seen "
-            "FROM posts ORDER BY last_seen DESC LIMIT ?", (limit,)).fetchall()
-        console.print(f"\n[bold]Most recent {len(recent)}:[/bold]")
-        for k, st, nm, pu, fs, ls, rs in recent or []:
-            who = (nm or pu or "(no author/url)")[:48]
-            console.print(f"  [{st}] {str(k)[:40]}  {who}  seen {rs}x"
-                          f" (first {str(fs)[:10]}, last {str(ls)[:10]})")
-    finally:
-        try:
-            conn.close()
-        except Exception:
-            pass
-    console.print("\nClear everything:  python fb_scraper.py notebook --clear")
-    console.print("Re-check everything once:  python fb_scraper.py scrape ... --fresh-run")
-    return 0
 
 
 # ------------------------------------------------------------------
@@ -534,18 +401,9 @@ def classify_link(url):
           or host.endswith("fb.me"))
     if not fb:
         return "external", u
-    # v17 fix: a hashtag link is a SEARCH PAGE, never a person's profile.
-    # This is what made your PEOPLE list show entries like
-    # "GlowCare Studio | facebook.com/hashtag/holidaybaking".
-    if "/hashtag/" in path:
-        return "hashtag", u
-    # v17: /reel/<id> is a post permalink (the Python side never knew this -
-    # only the JS collector did), and photo.php must be checked against the
-    # FULL url because urlparse keeps the query out of `path`.
-    if "/posts/" in path or "/videos/" in path or "/photos/" in path \
-            or "/reel/" in path or re.match(r"^/permalink\.php", path) \
-            or re.search(r"/story\.php", path) or "/pfbid" in path \
-            or re.search(r"/photo(?:\.php)?\?[^#]*fbid=\d", u):
+    if re.match(r"^/permalink\.php", path) or "/posts/" in path \
+            or "/videos/" in path or "/photos/" in path \
+            or re.search(r"/photo(\.php)?|/pfbid|/story\.php", path):
         return "post", u
     if "/groups/" in path:
         return "group", u
@@ -559,7 +417,7 @@ def classify_link(url):
 
 def bucket_links(hrefs):
     buckets = {"post": [], "profile": [], "page": [], "group": [],
-               "external": [], "fb_other": [], "hashtag": []}
+               "external": [], "fb_other": []}
     seen = set()
     for h in hrefs or []:
         kind, clean = classify_link(h)
@@ -610,6 +468,59 @@ def with_redirect_targets(hrefs):
 
 def _norm_text(s):
     return re.sub(r"\s+", " ", (s or "").lower()).strip()
+
+
+# ------------------------------------------------------------------
+# v17 NOTEBOOK: the bot's memory of every card it has EVER judged.
+# status: no_match | rejected | partial | author_verified | qualified
+# Anything recorded here is never re-checked in a later run - this is the
+# fix for "it comes back to check the same posts". Delete fb_notebook.json
+# to make the bot forget everything.
+# ------------------------------------------------------------------
+NOTEBOOK_FILE = Path(__file__).resolve().parent / "fb_notebook.json"
+NOTEBOOK_MAX_CARDS = 20000
+NOTEBOOK_SKIP_STATUS = {"no_match", "rejected", "partial",
+                        "author_verified", "qualified"}
+
+
+def notebook_load():
+    try:
+        data = json.loads(NOTEBOOK_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and isinstance(data.get("cards"), dict):
+            data.setdefault("version", 2)
+            return data
+    except Exception:
+        pass
+    return {"version": 2, "cards": {}}
+
+
+def notebook_save(nb):
+    try:
+        cards = nb.get("cards", {})
+        if len(cards) > NOTEBOOK_MAX_CARDS:
+            keep = sorted(cards.items(),
+                          key=lambda kv: kv[1].get("last_seen", ""), reverse=True)
+            nb["cards"] = dict(keep[:NOTEBOOK_MAX_CARDS])
+        NOTEBOOK_FILE.write_text(json.dumps(nb, ensure_ascii=False),
+                                 encoding="utf-8")
+    except Exception:
+        pass
+
+
+def notebook_note(nb, ident, status, reason="", author=None):
+    if not ident or nb is None:
+        return
+    today = datetime.now().strftime("%Y-%m-%d")
+    rec = nb["cards"].get(ident) or {}
+    rec["status"] = status
+    if reason:
+        rec["reason"] = str(reason)[:140]
+    if author:
+        rec["author"] = str(author)[:100]
+    rec["first_seen"] = rec.get("first_seen") or today
+    rec["last_seen"] = today
+    nb["cards"][ident] = rec
+
 
 # ------------------------------------------------------------------
 # Session helpers (unchanged)
@@ -874,11 +785,6 @@ def latest_post_ts(text, now=None):
         h = int(m.group(1))
         if 0 < h <= 72:
             best = _consider_earlier(best, now - timedelta(hours=h))
-    # v17: minutes labels ("3m") - common on fresh search cards
-    for m in re.finditer(r"\b(\d{1,2})\s*(?:m|min|mins|minutes?)\b", low):
-        mi = int(m.group(1))
-        if 0 < mi <= 90:
-            best = _consider_earlier(best, now - timedelta(minutes=mi))
     for m in re.finditer(r"\b(\d{1,3})\s*(d|days?|w|weeks?)\b", low):
         n = int(m.group(1))
         unit = m.group(2)
@@ -937,15 +843,34 @@ async def human_pause(a=1.5, b=4.0):
     await asyncio.sleep(random.uniform(a, b))
 
 
+DIALOG_BUTTONS = [
+    'div[role="dialog"] button:has-text("OK")',
+    'div[role="dialog"] button:has-text("Got it")',
+    'div[role="dialog"] button:has-text("Dismiss")',
+    'div[role="dialog"] button:has-text("Close")',
+    'div[role="dialog"] div[aria-label="Close"]',
+    '[role="alertdialog"] button:has-text("OK")',
+    '[role="alertdialog"] button:has-text("Got it")',
+    '[role="alertdialog"] div[aria-label="Close"]',
+]
+
+
 async def dismiss_overlays(page):
-    for sel in CONSENT_BUTTONS:
+    # v17: consent banners AND Facebook in-page dialogs (the "OK" popups a
+    # run can stall on). Each probe checks INSTANTLY (is_visible, no wait) -
+    # the old 1500ms-per-button timeouts silently cost up to ~8s per call.
+    clicked_any = False
+    for sel in CONSENT_BUTTONS + DIALOG_BUTTONS:
         try:
             btn = page.locator(sel).first
-            if await btn.is_visible(timeout=1500):
-                await btn.click()
-                await human_pause(1, 2)
+            if await btn.is_visible():
+                await btn.click(timeout=2000)
+                clicked_any = True
+                _diag_bump("popups_dismissed")
         except Exception:
             pass
+    if clicked_any:
+        await human_pause(0.4, 0.8)
 
 
 async def doctor():
@@ -1143,6 +1068,11 @@ def is_post_link(h):
 # any href inside it) is post-shaped. The timestamp anchor is the verified
 # post-specific element: Facebook anchors every post's timestamp to the
 # post's own permalink, so it is preferred over any other link in the card.
+# v17: the JS skip-set is GENERATED from Python's EXCLUDED_SLUGS so the two
+# lists can never drift apart again (that drift is how /hashtag/ links
+# leaked in as "author profiles").
+_SKIP_JSON = json.dumps(sorted(EXCLUDED_SLUGS))
+
 CARD_COLLECT_JS = r"""() => {
     const main = document.querySelector("[role='main']") || document.body;
     const out = [];
@@ -1164,14 +1094,7 @@ CARD_COLLECT_JS = r"""() => {
             || /[?&]story_fbid=\d+/.test(h)
             || /facebook\.com\/pfbid[\w-]+/.test(h);
     };
-    const skip = new Set(["permalink.php","photo.php","photo","watch","login.php",
-                          "home.php","profile.php","search","home","profile",
-                          "bookmarks","groups","events","marketplace","hashtag",
-                          "reel","reels","story","stories","video","videos",
-                          "people","pages","feed","friends","help","policies",
-                          "privacy","settings","gaming","live","save","notes",
-                          "fundraisers","donate","business","ads","about","places",
-                          "jobs","weather"]);
+    const skip = new Set(__SKIP_SLUGS_JSON__);
     const pick = (a) => {
         if (!a) return null;
         const h = a.getAttribute("href") || "";
@@ -1187,35 +1110,30 @@ CARD_COLLECT_JS = r"""() => {
             path.includes("/photos/") || path.includes("/reel/") ||
             path.includes("/permalink.php") || path.includes("/story.php")) return null;
         const name = (a.innerText || "").trim().split("\n")[0].trim().slice(0, 120);
-        if (!name || name.length < 2) return null;
-        if (name.startsWith("#")) return null;          // hashtag label, not a name
-        const low = name.toLowerCase();
-        if (/^(photo|video|reel|reels|post|story|stories|link|sponsored|see more|full story|shared|comment|like|reacted|sent|message|join|learn more)$/.test(low)) return null;
-        if (/^\d+$/.test(name)) return null;
-        return {url: u.origin + path, name: name};
+        if (name) {
+            // v17: never mistake a text line / URL / UI label for the author.
+            const t = name.toLowerCase();
+            if (t.startsWith("http") || t.startsWith("www.")) return null;
+            if (/\.(com|net|org|io|shop|store|site)([^a-z0-9]|$)/.test(t)) return null;
+            if (name.length > 60 || /(see more|\u2026|\.\.\.)/i.test(name)) return null;
+            if (/^(see more|like|comment|share|send|save|log in|sign up|learn more|join|view|shop now)/i.test(t)) return null;
+        }
+        return {url: u.origin + path, name: name || slug};
     };
     const authorOf = (card) => {
-        // v17: prefer a link whose text matches the card's first line (the
-        // author row is normally line 1, before the " . 3h" timestamp part).
-        // Junk links (hashtag/photo/comment anchors) are rejected by pick().
-        const fl = ((card.innerText || "").split("\n")[0] || "").trim();
-        const flName = fl.split(/\s+[\u00b7\u2022|]\s*/)[0].trim();
         for (const sel of ["h2 a[href]", "h3 a[href]", "h4 a[href]", "strong a[href]"]) {
             const r = pick(card.querySelector(sel));
             if (r) return r;
         }
-        let fallback = null;
-        for (const a of card.querySelectorAll("a[href]")) {
+        // v17: the author link always sits at the TOP of the card, so only
+        // the first 8 anchors are eligible - this stops sentence fragments
+        // from deeper in the post text being saved as the author.
+        const as = Array.from(card.querySelectorAll("a[href]")).slice(0, 8);
+        for (const a of as) {
             const r = pick(a);
-            if (!r) continue;
-            if (flName && r.name && r.name.toLowerCase() === flName.toLowerCase()) return r;
-            if (!fallback) fallback = r;
+            if (r) return r;
         }
-        if (flName && flName.length >= 2 && flName.length <= 80 && !flName.startsWith("#")) {
-            // name visible in the card text even without a usable profile link
-            return {url: null, name: flName};
-        }
-        return fallback || {url: null, name: null};
+        return {url: null, name: null};
     };
     // Stable fingerprint helper: deterministic, never random, so the SAME
     // card keeps the SAME identity across every collection cycle.
@@ -1258,10 +1176,6 @@ CARD_COLLECT_JS = r"""() => {
             }
         }
         const tsLabel = tsel ? (tsel.textContent || "").trim().slice(0, 80) : null;
-        // v17: does the timestamp really sit on a clickable link? If not,
-        // clicking it is pointless ("no-control" in your diagnostics -
-        // 21 of 21 cards in your last run). We check BEFORE clicking.
-        const tsControl = tsel ? Boolean(tsel.closest && tsel.closest("a[href]")) : false;
         const text = (card.innerText || "").slice(0, 8000);
         // PERMALINK RESOLUTION, in order of trust:
         //   1) the card's own timestamp anchor (verified post-specific)
@@ -1287,10 +1201,10 @@ CARD_COLLECT_JS = r"""() => {
         out.push({sid: sid, identity: identity, text: text,
                   hrefs: hrefs, pairs: pairs, post: post, ts_href: ts_href,
                   author_name: author.name, author_url: author.url,
-                  ts: ts, ts_label: tsLabel, ts_control: tsControl});
+                  ts: ts, ts_label: tsLabel});
     }
     return out;
-}"""
+}""".replace("__SKIP_SLUGS_JSON__", _SKIP_JSON)
 
 # JavaScript: author name + profile URL from the OPENED post. Prefers the
 # visible name (heading/strong link text) over the URL slug, and never
@@ -1299,14 +1213,7 @@ AUTHOR_JS = r"""() => {
     const main = document.querySelector("[role='main']");
     const art = main ? main.querySelector("[role='article']") : null;
     if (!art) return {url: null, name: null};
-    const skip = new Set(["permalink.php","photo.php","photo","watch","login.php",
-                          "home.php","profile.php","search","home","profile",
-                          "bookmarks","groups","events","marketplace","hashtag",
-                          "reel","reels","story","stories","video","videos",
-                          "people","pages","feed","friends","help","policies",
-                          "privacy","settings","gaming","live","save","notes",
-                          "fundraisers","donate","business","ads","about","places",
-                          "jobs","weather"]);
+    const skip = new Set(__SKIP_SLUGS_JSON__);
     const pick = (a) => {
         if (!a) return null;
         const h = a.getAttribute("href") || "";
@@ -1321,19 +1228,20 @@ AUTHOR_JS = r"""() => {
         if (path.includes("/posts/") || path.includes("/videos/") ||
             path.includes("/photos/") || path.includes("/permalink.php")) return null;
         const name = (a.innerText || "").trim().split("\n")[0].trim().slice(0, 120);
-        if (!name || name.length < 2) return null;
-        if (name.startsWith("#")) return null;          // hashtag label, not a name
-        const low = name.toLowerCase();
-        if (/^(photo|video|reel|reels|post|story|stories|link|sponsored|see more|full story|shared|comment|like|reacted|sent|message|join|learn more)$/.test(low)) return null;
-        if (/^\d+$/.test(name)) return null;
-        return {url: u.origin + path, name: name};
+        if (name) {
+            const t = name.toLowerCase();
+            if (t.startsWith("http") || t.startsWith("www.")) return null;
+            if (/\.(com|net|org|io|shop|store|site)([^a-z0-9]|$)/.test(t)) return null;
+            if (name.length > 60 || /(see more|\u2026|\.\.\.)/i.test(name)) return null;
+        }
+        return {url: u.origin + path, name: name || slug};
     };
     for (const sel of ["h2 a[href]", "h3 a[href]", "h4 a[href]", "strong a[href]"]) {
         const r = pick(art.querySelector(sel));
         if (r) return r;
     }
     return {url: null, name: null};
-}"""
+}""".replace("__SKIP_SLUGS_JSON__", _SKIP_JSON)
 
 # JavaScript: find the REAL "See more" controls inside ONE element scope and
 # click them. A single evaluate is used instead of Playwright text= selectors
@@ -1398,7 +1306,7 @@ async def _expand_see_more_in_scope(scope, max_rounds=4):
         # The old `sleep(700)` froze the run for ~11.6 minutes per clicked
         # 'See more', which is exactly why the scrape stalled after the
         # first cards were discovered and never scrolled again.
-        await asyncio.sleep(0.7)
+        await asyncio.sleep(0.5)
         try:
             new = len(await scope.inner_text() or "")
         except Exception:
@@ -1436,10 +1344,7 @@ def write_post_reports(uniq, partials, diag, out, stamp):
     html_path = out / f"results_{stamp}.html"
 
     # ---- JSON: complete structured data ----
-    json_path.write_text(json.dumps({"results": uniq,
-                                     "people": [r for r in uniq
-                                                if r.get("via") == "author_profile_page"],
-                                     "partials": partials, "_diag": diag},
+    json_path.write_text(json.dumps({"results": uniq, "partials": partials, "_diag": diag},
                                     indent=2, ensure_ascii=False), encoding="utf-8")
 
     # ---- TXT: one consolidated, complete list ----
@@ -1470,10 +1375,6 @@ def write_post_reports(uniq, partials, diag, out, stamp):
         lines.append(f"posted:      {r.get('date') or 'unknown'}"
                      + (f"  (label: {r.get('date_label')})" if r.get("date_label") else ""))
         lines.append(f"permalink:   {r.get('post_permalink') or '(no permalink on card)'}")
-        if r.get("via") == "author_profile_page":
-            lines.append("verified via: the author's profile page (post permalink not available)")
-        if r.get("confidence") == "medium":
-            lines.append("confidence:   MEDIUM - keyword was in a link destination, not the post text")
         lines.append(f"match:       {r.get('match_type')} -> {r.get('match_evidence')}")
         lines.append(f"date filter: {r.get('date_filter_status', 'n/a')}")
         for w in r.get("warnings", []):
@@ -1775,67 +1676,6 @@ def _card_record(card, ev):
             "match_type": ev["type"], "match_evidence": ev["evidence"],
             "card_only": True}
 
-
-async def _verify_author_page(tab, author_url, expect_name, ev, args):
-    """v17: open the AUTHOR's profile/Page (never an arbitrary link), check
-    the visible name against the card, read their recent activity for an
-    approx date, and run the keyword against the profile's visible text plus
-    every link destination. Returns a PEOPLE record (a verified result for
-    your report) or None when the page cannot be verified."""
-    rec = {"url": author_url, "type": "person", "post": False,
-           "via": "author_profile_page", "name": None, "author": None,
-           "author_url": author_url, "text": None, "timestamp": None,
-           "date": None, "date_label": None, "post_permalink": None,
-           "external_links": [], "external_links_truncated": False,
-           "warnings": [],
-           "see_more": {"found": 0, "clicked": 0, "failed": 0,
-                        "expanded": 0, "still_truncated": False},
-           "match_type": ev["type"], "match_evidence": ev["evidence"],
-           "confidence": "profile-verified"}
-    try:
-        await tab.goto(author_url, wait_until="domcontentloaded", timeout=30000)
-    except Exception as e:
-        rec["warnings"].append("profile page did not load: " + str(e)[:80])
-        return None
-    cur = tab.url.lower()
-    if any(bit in cur for bit in CHALLENGE_URL_BITS) or "login" in cur:
-        rec["warnings"].append("profile page hit a checkpoint/login wall")
-        return None
-    try:
-        await dismiss_overlays(tab)
-        await asyncio.sleep(1.5)
-        title = ((await tab.title()) or "").replace(" | Facebook", "").strip()
-        body = (await tab.inner_text("body") or "")[:30000]
-        hrefs = await tab.eval_on_selector_all(
-            "[role='main'] a[href]", "els => els.slice(0, 200).map(e => e.href)")
-    except Exception as e:
-        rec["warnings"].append("profile page unreadable: " + str(e)[:80])
-        return None
-    rec["name"] = title or None
-    rec["author"] = title or expect_name or None
-    if expect_name and title:
-        ratio = SequenceMatcher(None, _norm_text(expect_name),
-                                _norm_text(title)).ratio()
-        if ratio < 0.4 and _norm_text(expect_name) not in _norm_text(body[:2000]):
-            rec["warnings"].append(
-                f"name mismatch (card '{expect_name}' vs page '{title}') - kept but flagged")
-            rec["confidence"] = "profile-opened-name-mismatch"
-    ts = latest_post_ts(body)
-    if ts:
-        # approx only - never claim an exact data-utime we did not see
-        rec["approx_ts"] = int(ts.timestamp())
-        rec["date"] = ts.strftime("%Y-%m-%d")
-        rec["date_label"] = "approx from profile activity"
-    all_hrefs = with_redirect_targets(hrefs or [])
-    prof_ev = match_evidence(body, all_hrefs, args.query) or ev
-    rec["text"] = body[:4000]
-    rec["match_type"] = prof_ev["type"]
-    rec["match_evidence"] = prof_ev["evidence"]
-    rec["warnings"].append(
-        "verified by opening the author's profile page - the individual "
-        "post permalink was not available on the search card")
-    return rec
-
 # ------------------------------------------------------------------
 # v16: verified permalink resolution + verified-only acceptance
 # ------------------------------------------------------------------
@@ -1863,37 +1703,21 @@ async def _timestamp_permalink(page, sid):
     return href if is_post_link(href) else None
 
 
-DIALOG_SNAPSHOT_JS = r"""() => {
-    const dlgs = Array.from(document.querySelectorAll("[role='dialog']"));
-    for (const d of dlgs) {
-        const art = d.querySelector("[role='article']") || d;
-        const text = (art.innerText || "").trim();
-        if (text.length < 40) continue;
-        const links = Array.from(art.querySelectorAll("a[href]")).map(a => a.href);
-        return {found: true, text: text.slice(0, 20000), links: links.slice(0, 80)};
-    }
-    return {found: false};
-}"""
-
-
-async def _timestamp_click_open(page, ctx, sid):
-    """v17 - replaces the old ~5s wait. Click the card's timestamp control
-    (the caller has already verified the card HAS one) and watch ~2 seconds
-    for THREE outcomes:
-      1. same-tab navigation to a post permalink -> {"url": landing}
-      2. a popup/new tab with a post permalink   -> {"url": popup}
-      3. an IN-PAGE DIALOG showing the post      -> {"dialog": {text, links}}
-    Nothing happens -> {"no_nav": True} - your runs showed this is the most
-    common outcome; it now costs ~2s instead of ~5s. The search page is
-    restored whenever the click navigated it away."""
+async def _open_via_timestamp_click(page, ctx, sid):
+    """Last-resort, still verified: click the card's timestamp control (the
+    only post-specific interactive element in the card). Facebook answers that
+    click in TWO ways depending on the surface: same-tab navigation OR opening
+    the post in a NEW TAB (target=_blank) - the "two tabs" symptom. Handle
+    BOTH: take the landing URL from whichever happened, keep it ONLY when it
+    verifies as a post-shaped permalink, and close every tab the click opened.
+    Arbitrary links / author profiles / external URLs are never opened."""
     if not sid:
-        return {"no_nav": True}
+        return None
     before = page.url
     try:
         before_pages = list(ctx.pages)
     except Exception:
         before_pages = [page]
-    result = {"no_nav": True}
     try:
         clicked = bool(await page.evaluate(
             "(sid) => { const c = document.querySelector(`[data-fbsid='${sid}']`);"
@@ -1901,18 +1725,13 @@ async def _timestamp_click_open(page, ctx, sid):
             " if (!t) return false; const a = t.closest ? t.closest('a[href]') : null;"
             " if (!a) return false; a.click(); return true; }", sid))
         if not clicked:
-            _diag_bump("time_click_card_gone")
-            return {"no_nav": True}
-        _diag_bump("time_click_fired")
-        opened = False
-        for _ in range(8):                      # 8 x 0.25s = 2s, not 4-5s
-            await asyncio.sleep(0.25)
+            return None
+        # Watch BOTH outcomes for up to ~4s: same-tab navigation, or a popup tab.
+        for _ in range(8):
+            await asyncio.sleep(0.2)
             try:
                 if page.url != before and is_post_link(page.url):
-                    _diag_bump("time_click_opened")
-                    result = {"url": page.url}
-                    opened = True
-                    break
+                    return page.url
             except Exception:
                 pass
             popup_url = None
@@ -1924,7 +1743,9 @@ async def _timestamp_click_open(page, ctx, sid):
                         u = p.url
                     except Exception:
                         continue
-                    if u and u != "about:blank" and is_post_link(u):
+                    if not u or u == "about:blank":
+                        continue
+                    if is_post_link(u):
                         popup_url = u
                     try:
                         await p.close()
@@ -1933,27 +1754,15 @@ async def _timestamp_click_open(page, ctx, sid):
             except Exception:
                 pass
             if popup_url:
-                _diag_bump("time_click_opened")
-                result = {"url": popup_url}
-                opened = True
-                break
-        if not opened:
-            # No navigation - does an in-page dialog hold the post?
-            try:
-                dlg = await page.evaluate(DIALOG_SNAPSHOT_JS)
-            except Exception:
-                dlg = None
-            if dlg and dlg.get("found"):
-                _diag_bump("dialogs_detected")
-                result = {"dialog": {"text": dlg.get("text", ""),
-                                     "links": dlg.get("links", [])}}
-            else:
-                _diag_bump("time_click_no_nav")
+                return popup_url
+        return None
     except Exception:
-        result = {"no_nav": True}
+        return None
     finally:
-        # Always restore the search page when the click navigated the main
-        # tab away, so the next collection cycle still sees the results.
+        # v16.1 FIX: ALWAYS restore the search page when the click navigated the
+        # main tab away. The old code skipped go_back exactly when the landing
+        # URL was post-shaped, stranding the run on the post page so the next
+        # collection cycle harvested the post instead of the search results.
         try:
             if page.url != before:
                 try:
@@ -1963,10 +1772,9 @@ async def _timestamp_click_open(page, ctx, sid):
                         await page.goto(before, wait_until="domcontentloaded", timeout=30000)
                     except Exception:
                         pass
-                await asyncio.sleep(0.6)
+                await asyncio.sleep(0.8)
         except Exception:
             pass
-    return result
 
 
 def _accept_opened_post(rec, full_ev, s_date, u_date, qualifying, partials):
@@ -2068,6 +1876,11 @@ async def scrape_posts(args, out):
     except Exception:
         budget = 1500
     deadline = time.time() + max(budget, 120)
+    _keep_awake_on()
+    nb = notebook_load()
+    notebook_start = len(nb.get("cards", {}))
+    author_opens = 0
+    author_open_limit = 30
 
     browser = None
     try:
@@ -2080,7 +1893,7 @@ async def scrape_posts(args, out):
             console.print(f"[cyan]Searching posts:[/cyan] {url}")
             await page.goto(url, wait_until="domcontentloaded", timeout=60000)
             await dismiss_overlays(page)
-            await human_pause(3, 5)
+            await human_pause(2, 3)
             cookie_names = {c["name"] for c in await ctx.cookies()}
             cur = page.url.lower()
             if any(bit in cur for bit in CHALLENGE_URL_BITS) or not ({"c_user", "xs"} <= cookie_names):
@@ -2128,13 +1941,6 @@ async def scrape_posts(args, out):
             feed_exhausted = False
             processed = set()
             tab = None           # created lazily on the first verified open (no idle second tab)
-            # -- v17 state: notebook, author-page budget, people list --
-            nb = nb_connect()
-            run_id = datetime.now().strftime("%Y%m%d_%H%M%S")
-            author_open_max = min(max(int(getattr(args, "author_open_max", 3) or 0), 0), 10)
-            DIAG["profile_verify_limit"] = author_open_max
-            author_opened = 0
-            people_seen = []
 
             def _merge_cards(found):
                 added = 0
@@ -2160,8 +1966,6 @@ async def scrape_posts(args, out):
                             old["post"] = c.get("post") or old.get("post")
                             old["author_name"] = c.get("author_name") or old.get("author_name")
                             old["author_url"] = c.get("author_url") or old.get("author_url")
-                            if c.get("sid") and old.get("sid") and c["sid"] != old["sid"]:
-                                _diag_bump("fresh_sids")
                             old["sid"] = c.get("sid") or old.get("sid")
                     else:
                         cards[ident] = c
@@ -2196,25 +2000,19 @@ async def scrape_posts(args, out):
                         continue
                     processed.add(ident)
                     card = cards[ident]
-                    _by = card.get("author_name") or ""
-                    console.print(f"  [dim]card: {ident[:52]}" + (f" | by: {_by}" if _by else "") + "[/dim]")
-                    if _by and not card.get("author_url"):
-                        _diag_bump("authors_from_text")
-
-                    # -- v17 NOTEBOOK: has this exact post/card been handled in
-                    # an earlier run? Then do NOT spend time on it again. Every
-                    # verdict below is written to the notebook, so from the
-                    # second run onward the bot only ever checks NEW posts.
-                    key = stable_card_key(card)
-                    if key and not getattr(args, "fresh_run", False):
-                        prev = nb_lookup(nb, key)
-                        if prev and prev.get("status") in NOTEBOOK_DONE_STATUSES:
-                            _diag_bump("notebook_skips")
-                            if card.get("post"):
-                                _diag_bump("reels_skipped")
-                            console.print(f"  [dim]skip (notebook: {prev.get('status')}"
-                                          f", seen {str(prev.get('last_seen', ''))[:10]}): {ident[:44]}[/dim]")
-                            continue
+                    # v17 NOTEBOOK: anything already judged in an earlier run
+                    # (no-match, saved partial, already-delivered lead) is
+                    # skipped instantly - no See More clicks, no open
+                    # attempts, no wasted seconds. This is the fix for "it
+                    # comes back to check the same posts every run".
+                    prev = nb.get("cards", {}).get(ident)
+                    if prev and prev.get("status") in NOTEBOOK_SKIP_STATUS:
+                        console.print(f"  skip (notebook: {prev.get('status')}, "
+                                      f"seen {prev.get('first_seen', '?')}): {ident[:40]}")
+                        _diag_bump("notebook_skips")
+                        continue
+                    console.print(f"  [dim]card: {ident[:40]} | by: "
+                                  f"{(card.get('author_name') or '?')[:48]}[/dim]")
 
                     # 1) Expand THIS card's own See More controls only, and
                     #    count an expansion only when THIS card's text grows.
@@ -2233,23 +2031,18 @@ async def scrape_posts(args, out):
                                                 card["text"] = uc["text"]
                                                 card["hrefs"] = uc["hrefs"]
                                                 card["pairs"] = uc.get("pairs", card.get("pairs", []))
-                                                card["ts_control"] = uc.get("ts_control", card.get("ts_control"))
                                     except Exception:
                                         pass
-                            else:
-                                _diag_bump("card_expansions_skipped")
                         except Exception:
                             pass
 
                     # 2) Resolve a VERIFIED post permalink:
-                    #    a) post-shaped link collected with the card. THIS is
-                    #       what you saw open in the second tab: a Reel card
-                    #       carries its own real /reel/<id>/ address, so it
-                    #       opens. Normal cards only carry session-only
-                    #       "fp:" tokens, and hashtag/text links are NEVER
-                    #       opened as posts.
-                    #    b) the card's own TIMESTAMP ANCHOR href (only when
-                    #       the timestamp really is a link)
+                    #    a) post-shaped link collected with the card
+                    #    b) the card's own TIMESTAMP ANCHOR href
+                    #    c) click the timestamp control; use the landing URL
+                    #       (same tab OR popup tab) only when it verifies as
+                    #       post-shaped. Arbitrary links / author profiles /
+                    #       external URLs are NEVER opened as posts.
                     post_url = card.get("post")
                     if not post_url:
                         ts_href = card.get("ts_href")
@@ -2257,92 +2050,12 @@ async def scrape_posts(args, out):
                             ts_href = await _timestamp_permalink(page, sid)
                         if ts_href and is_post_link(ts_href):
                             post_url = ts_href
+                    if not post_url and sid and (card.get("ts") or card.get("ts_label")):
+                        clicked_url = await _open_via_timestamp_click(page, ctx, sid)
+                        if clicked_url:
+                            post_url = clicked_url
+                            console.print(f"  [dim]permalink recovered via timestamp click: {clicked_url[:80]}[/dim]")
 
-                    # 2c) v17 speed rule: only cards that MATCH the keyword
-                    #     ever get the (slow) timestamp click. No-match cards
-                    #     go straight to the notebook and never come back.
-                    clicked_note = "no_control"
-                    ev_early = None
-                    if not post_url:
-                        ev_early = match_evidence(card.get("text", ""),
-                                                  with_redirect_targets(card.get("hrefs", [])),
-                                                  args.query)
-                        if ev_early is None:
-                            _diag_bump("rejected_no_keyword_match")
-                            if not card.get("ts_control"):
-                                _diag_bump("time_click_no_control")
-                            if key:
-                                nb_record(nb, key, kind="card",
-                                          author_name=card.get("author_name") or None,
-                                          author_url=card.get("author_url") or None,
-                                          text_head=_norm_text(card.get("text", ""))[:120],
-                                          ts_label=card.get("ts_label"),
-                                          status="no_match", last_run_id=run_id)
-                            continue
-                        if card.get("ts_control") and (card.get("ts") or card.get("ts_label")):
-                            clicked = await _timestamp_click_open(page, ctx, sid)
-                            if clicked.get("url"):
-                                post_url = clicked["url"]
-                                card["post"] = post_url
-                                key = stable_card_key(card) or key
-                                console.print(f"  [dim]permalink recovered via timestamp click: {post_url[:80]}[/dim]")
-                            elif clicked.get("dialog"):
-                                clicked_note = "dialog"
-                                _d = clicked["dialog"]
-                                _d_ev = match_evidence(_d.get("text", ""),
-                                                       with_redirect_targets(_d.get("links", [])),
-                                                       args.query)
-                                if _d_ev is None:
-                                    _diag_bump("rejected_no_keyword_match")
-                                    if key:
-                                        nb_record(nb, key, kind="card",
-                                                  text_head=_norm_text(_d.get("text", ""))[:120],
-                                                  status="no_match", last_run_id=run_id)
-                                    continue
-                                drec = {"url": None, "type": "post", "post": True,
-                                        "name": None, "author": None, "author_url": None,
-                                        "text": _d.get("text", ""), "text_truncated": False,
-                                        "timestamp": None, "date": None, "date_label": None,
-                                        "post_permalink": None, "external_links": [],
-                                        "external_links_truncated": False,
-                                        "warnings": ["post captured from an in-page dialog"
-                                                     " (Facebook showed the post without navigating)"],
-                                        "see_more": {"found": 0, "clicked": 0, "failed": 0,
-                                                     "expanded": 0, "still_truncated": False},
-                                        "match_type": _d_ev["type"],
-                                        "match_evidence": _d_ev["evidence"]}
-                                for _dl in _d.get("links", []):
-                                    if is_post_link(_dl):
-                                        drec["post_permalink"] = _dl
-                                        drec["url"] = _dl
-                                        _diag_bump("dialogs_opened_permalink")
-                                        break
-                                else:
-                                    _diag_bump("dialogs_text_only")
-                                _dv = _accept_opened_post(drec, _d_ev, s_date, u_date,
-                                                          qualifying, partials)
-                                console.print(f"  [dim]in-page dialog extract -> {_dv} ({_d_ev['type']})[/dim]")
-                                if key:
-                                    nb_record(nb, key, kind="post",
-                                              post_url=drec.get("post_permalink"),
-                                              text_head=_norm_text(drec.get("text") or "")[:120],
-                                              status=("opened_verified" if _dv == "qualifying" and
-                                                      _d_ev["type"] in ("text", "fuzzy_text")
-                                                      else "opened_linkmatch" if _dv == "qualifying"
-                                                      else "partial" if _dv == "partial"
-                                                      else "outside_date_range"),
-                                              match_type=_d_ev["type"],
-                                              match_evidence=_d_ev["evidence"],
-                                              last_run_id=run_id)
-                                await human_pause(0.5, 1.0)
-                                continue
-                            else:
-                                clicked_note = "clicked-no-nav"
-                        elif not card.get("ts_control"):
-                            _diag_bump("time_click_no_control")
-
-                    # 3) Open the post when we hold a real permalink (reels,
-                    #    shared posts, photo permalinks...).
                     if post_url:
                         if tab is None:
                             tab = await ctx.new_page()
@@ -2357,175 +2070,88 @@ async def scrape_posts(args, out):
                         full_ev = match_evidence(rec.get("text"), full_hrefs, args.query)
                         verdict = _accept_opened_post(rec, full_ev, s_date, u_date,
                                                       qualifying, partials)
-                        if verdict == "qualifying":
-                            if full_ev and full_ev["type"] in ("text", "fuzzy_text"):
-                                note = "VERIFIED match - counts toward your total"
-                            else:
-                                # keyword found only in a LINK destination
-                                note = ("link-evidence match (keyword in a link,"
-                                        " not the text - lower confidence)")
-                                rec["confidence"] = "medium"
-                                rec["warnings"].append(
-                                    "keyword matched a LINK destination, not the post text"
-                                    " - lower confidence")
-                        elif verdict == "partial":
-                            note = "PARTIAL - opened but unverified, not counted"
-                        else:
-                            note = "no match"
+                        notebook_note(nb, ident,
+                                      "qualified" if verdict == "qualifying"
+                                      else "partial" if verdict == "partial"
+                                      else "rejected",
+                                      author=rec.get("author"))
+                        note = {"qualifying": "VERIFIED match - counts toward your total",
+                                "partial": "PARTIAL - opened but unverified, not counted",
+                                "rejected": "no match"}[verdict]
                         console.print(f"  [{inspected}/{inspect_max}] opened {post_url[:80]} -> {note}"
                                       + ("" if full_ev is None else f" ({full_ev['type']})"))
-                        if key:
-                            nb_record(nb, key, kind="post", post_url=post_url,
-                                      author_name=rec.get("author"),
-                                      author_url=rec.get("author_url"),
-                                      text_head=_norm_text(rec.get("text") or "")[:120],
-                                      ts_label=rec.get("date_label"),
-                                      approx_date=rec.get("date"),
-                                      status=("opened_verified" if verdict == "qualifying" and
-                                              full_ev and full_ev["type"] in ("text", "fuzzy_text")
-                                              else "opened_linkmatch" if verdict == "qualifying"
-                                              else "partial" if verdict == "partial"
-                                              else "outside_date_range" if full_ev is not None
-                                              else "opened_rejected"),
-                                      match_type=(full_ev or {}).get("type"),
-                                      match_evidence=(full_ev or {}).get("evidence"),
-                                      last_run_id=run_id)
-                        await human_pause(0.6, 1.2)
+                        await human_pause(0.8, 1.4)
                         continue
 
-                    # 4) No way to open the post itself -> UNVERIFIED PARTIAL +
-                    #    AUTHOR-PAGE VERIFY (v17). When the card shows a real
-                    #    profile link for its author, open THAT author's page
-                    #    (budget-limited) and capture the PERSON: name, profile
-                    #    URL, approx activity date, keyword evidence. This is
-                    #    how "the people who post" finally get captured even
-                    #    when Facebook hides the post permalink.
-                    bucket_links(card.get("hrefs", []))   # honest url counters
+                    # 3) No verified way to open this post -> card-only
+                    #    UNVERIFIED PARTIAL. It is saved (clearly labeled) but
+                    #    can NEVER count toward --max.
                     hrefs = with_redirect_targets(card.get("hrefs", []))
-                    ev = ev_early or match_evidence(card.get("text", ""), hrefs, args.query)
-                    author_name = card.get("author_name") or ""
-                    author_url = card.get("author_url") or ""
-                    akind, aclean = classify_link(author_url) if author_url else ("none", "")
-                    approx_ts = card.get("ts")
-                    approx_label = card.get("ts_label")
-                    if not approx_ts:
-                        _approx_dt = latest_post_ts(card.get("text", ""))
-                        if _approx_dt:
-                            approx_ts = int(_approx_dt.timestamp())
-                            approx_label = (approx_label or "approx from card text")
-                            _diag_bump("approx_dates")
-
+                    ev = match_evidence(card.get("text", ""), hrefs, args.query)
                     if ev is None:
                         _diag_bump("rejected_no_keyword_match")
-                        if key:
-                            nb_record(nb, key, kind="card",
-                                      author_name=author_name or None,
-                                      author_url=aclean if akind == "profile" else None,
-                                      text_head=_norm_text(card.get("text", ""))[:120],
-                                      ts_label=approx_label,
-                                      approx_date=(datetime.fromtimestamp(
-                                          approx_ts, tz=LAGOS).strftime("%Y-%m-%d %H:%M")
-                                          if approx_ts else None),
-                                      status="no_match", last_run_id=run_id)
+                        notebook_note(nb, ident, "no_match")
                         continue
-
-                    # 4a) AUTHOR-PAGE VERIFY (the fix for "not getting the
-                    #     people who post")
-                    if akind == "profile" and aclean and author_opened < author_open_max:
-                        akey = "author:" + aclean.lower().rstrip("/")
-                        aprev = nb_lookup(nb, akey)
-                        if aprev and aprev.get("status") == "author_verified":
-                            # person already captured in an earlier run
-                            if key:
-                                nb_record(nb, key, kind="card",
-                                          author_name=author_name or None,
-                                          author_url=aclean,
-                                          text_head=_norm_text(card.get("text", ""))[:120],
-                                          status="author_verified", last_run_id=run_id)
-                            continue
-                        _diag_bump("profile_verify_attempted")
+                    # v17 AUTHOR-PAGE VERIFICATION: Facebook hides post
+                    # permalinks on most search cards (that is exactly why
+                    # nothing could be opened). When the card carries a REAL
+                    # author link (never a hashtag/photo link - those are
+                    # filtered now), the author's own page is opened once to
+                    # prove the lead is real; that result COUNTS toward --max.
+                    a_url = card.get("author_url")
+                    if (a_url and not date_filter_active
+                            and author_opens < author_open_limit):
+                        author_opens += 1
+                        _diag_bump("author_page_opens")
                         if tab is None:
                             tab = await ctx.new_page()
-                        people_rec = await _verify_author_page(tab, aclean, author_name, ev, args)
-                        if people_rec:
-                            author_opened += 1
-                            _diag_bump("profile_verify_opened")
-                            people_rec["date_filter_status"] = \
-                                "approx_profile_date" if date_filter_active else "no_range"
-                            qualifying.append(people_rec)
-                            people_seen.append({"author": people_rec.get("author"),
-                                                "author_url": aclean,
-                                                "_people_status": "VERIFIED via profile page"})
-                            nb_record(nb, akey, kind="person",
-                                      author_name=people_rec.get("author"),
-                                      author_url=aclean, status="author_verified",
-                                      match_type=ev["type"], match_evidence=ev["evidence"],
-                                      last_run_id=run_id)
-                            if key:
-                                nb_record(nb, key, kind="card", post_url=card.get("post"),
-                                          author_name=author_name or None, author_url=aclean,
-                                          text_head=_norm_text(card.get("text", ""))[:120],
-                                          ts_label=approx_label,
-                                          approx_date=people_rec.get("date"),
-                                          status="author_verified",
-                                          match_type=ev["type"], match_evidence=ev["evidence"],
-                                          last_run_id=run_id)
-                            console.print(f"  [green]author verified via profile page: "
-                                          f"{people_rec.get('author')} ({aclean})[/green]")
-                            await human_pause(0.8, 1.5)
+                        vname, okp = await _verify_author_page(tab, a_url)
+                        if okp:
+                            rec = _card_record(card, ev)
+                            rec.pop("card_only", None)
+                            rec.pop("_partial_reason", None)
+                            rec["url"] = a_url
+                            rec["name"] = vname or rec.get("name")
+                            rec["author"] = vname or rec.get("author")
+                            rec["author_url"] = a_url
+                            rec["verification"] = "author_profile"
+                            rec["warnings"] = ["post not opened (Facebook hides the "
+                                               "permalink); author page verified instead"]
+                            qualifying.append(rec)
+                            _diag_bump("author_verified")
+                            _diag_bump("keyword_matches")
+                            notebook_note(nb, ident, "author_verified",
+                                          author=rec.get("author"))
+                            console.print(f"  [green]lead VERIFIED via author page "
+                                          f"(counts toward --max): {rec.get('name') or a_url[:60]}[/green]")
+                            await human_pause(0.8, 1.4)
                             continue
-                        await human_pause(0.5, 1.0)
-
-                    # 4b) card-only partial (saved + labeled, NEVER counted
-                    #     toward --max)
                     rec = _card_record(card, ev)
-                    if approx_ts and not rec.get("timestamp"):
-                        rec["approx_ts"] = approx_ts
-                        rec["date"] = datetime.fromtimestamp(
-                            approx_ts, tz=LAGOS).strftime("%Y-%m-%d %H:%M")
-                        rec["date_label"] = approx_label or "approx from card text"
-                        rec["date_is_approx"] = True
                     rec["_partial_reason"] = ("no post permalink exposed and no verified "
                                               "post-specific control could open it - "
                                               "card-level preview only, post never opened")
-                    if akind != "profile" and author_url:
-                        rec["_partial_reason"] += f"; author link not usable ({akind})"
                     dfs = _date_filter_status(rec.get("timestamp"), s_date, u_date)
                     rec["date_filter_status"] = dfs
                     if dfs == "outside_range":
                         _diag_bump("rejected_date")
-                        if key:
-                            nb_record(nb, key, kind="card", status="outside_date_range",
-                                      author_name=author_name or None,
-                                      author_url=aclean if akind == "profile" else None,
-                                      text_head=_norm_text(card.get("text", ""))[:120],
-                                      last_run_id=run_id)
+                        notebook_note(nb, ident, "rejected", reason="date filter")
                         continue
                     if dfs == "unknown_date_kept" and date_filter_active:
                         rec["_partial_reason"] += ("; publication date unverified "
                                                    "(excluded from the verified count)")
                         _diag_bump("unverified_date_kept")
                     partials.append(rec)
+                    notebook_note(nb, ident, "partial",
+                                  reason=rec.get("_partial_reason", ""),
+                                  author=rec.get("author"))
                     _diag_bump("card_only_records")
                     _diag_bump("permalink_unknown")
                     _diag_bump("unverified_keyword_matches")
                     if rec.get("author"):
                         _diag_bump("author_found")
-                    people_seen.append({"author": rec.get("author"),
-                                        "author_url": aclean if akind == "profile" else None,
-                                        "_people_status": "unverified partial"})
-                    console.print(f"  [yellow]card-only partial kept (never counted): {ident[:60]}"
-                                  f" (click: {clicked_note})[/yellow]")
-                    if key:
-                        nb_record(nb, key, kind="card", post_url=card.get("post"),
-                                  author_name=author_name or None,
-                                  author_url=aclean if akind == "profile" else None,
-                                  text_head=_norm_text(card.get("text", ""))[:120],
-                                  ts_label=approx_label,
-                                  approx_date=rec.get("date"),
-                                  status="partial", reject_reason=rec.get("_partial_reason"),
-                                  match_type=ev["type"], match_evidence=ev["evidence"],
-                                  last_run_id=run_id)
+                    if rec.get("timestamp"):
+                        _diag_bump("date_found")
+                    console.print(f"  [yellow]card-only partial kept (never counted): {ident[:60]}[/yellow]")
 
                 if len(qualifying) >= max_posts or inspected >= inspect_max:
                     break
@@ -2560,30 +2186,16 @@ async def scrape_posts(args, out):
                     try:
                         await page.goto(url, wait_until="domcontentloaded", timeout=60000)
                         await dismiss_overlays(page)
-                        await page.wait_for_timeout(4000)
+                        await page.wait_for_timeout(2500)
                     except Exception:
                         pass
                 console.print(f"  scroll {scrolls + 1}: {len(cards)} unique candidates,"
                               f" {len(qualifying)}/{max_posts} verified qualifying,"
-                              f" {len(partials)} partials, {inspected} opened,"
-                              f" {DIAG.get('notebook_skips', 0)} notebook-skips"
+                              f" {len(partials)} partials, {inspected} opened"
                               f"  [containers: {DIAG.get('result_containers', 0)},"
                               f" anchors: {DIAG.get('anchors_total', 0)}]")
                 await page.mouse.wheel(0, 3200)
-                # v17: adaptive wait - continue as soon as new content lands
-                # (0.5s polls, 3s cap) instead of a fixed 2-3.5s sleep.
-                _base_anchors = int(DIAG.get("anchors_total") or 0)
-                for _w in range(6):
-                    await asyncio.sleep(0.5)
-                    try:
-                        _now_anchors = await page.eval_on_selector_all(
-                            "[role='main'] a[href]", "els => els.length")
-                    except Exception:
-                        _now_anchors = 0
-                    if _now_anchors:
-                        DIAG["anchors_total"] = _now_anchors
-                    if _now_anchors > _base_anchors:
-                        break
+                await human_pause(1.2, 2.0)
                 scrolls += 1
                 _diag_bump("scrolls_performed")
 
@@ -2600,7 +2212,7 @@ async def scrape_posts(args, out):
                     try:
                         await page.goto(url, wait_until="domcontentloaded", timeout=60000)
                         await dismiss_overlays(page)
-                        await human_pause(3, 5)
+                        await human_pause(2, 3)
                     except Exception:
                         break
                     if await _collect():
@@ -2688,7 +2300,6 @@ async def scrape_posts(args, out):
     partials_u.sort(key=lambda r: (r.get("timestamp") or 0), reverse=True)
 
     DIAG["qualifying_results"] = len(uniq)
-    DIAG["qualifying_people"] = sum(1 for r in uniq if r.get("via") == "author_profile_page")
     DIAG["partial_results"] = len(partials_u)
     DIAG["inspection_limit_reached"] = inspected >= inspect_max and len(uniq) < max_posts
     if len(uniq) >= max_posts:
@@ -2721,27 +2332,28 @@ async def scrape_posts(args, out):
         DIAG["incomplete_reason"] = "facebook_exposed_limited_candidates"
         DIAG["stop_reason"] = "limited_candidates"
 
+    notebook_save(nb)
+    DIAG["notebook_cards_total"] = len(nb.get("cards", {}))
+    DIAG["notebook_cards_before"] = notebook_start
+
+    console.print("\n[bold]PEOPLE FOUND THIS RUN:[/bold]")
+    for r in uniq:
+        console.print(f"  [green]- {(r.get('name') or '?')} | {r.get('url') or ''}"
+                      f" | verified ({r.get('verification', 'post opened')})[/green]")
+    for r in partials_u:
+        console.print(f"  [yellow]- {(r.get('author') or (r.get('text') or '')[:60] or '?')}"
+                      f" | {r.get('author_url') or '(profile link not found)'}"
+                      f" | unverified partial[/yellow]")
+
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     json_path, txt_path, html_path = write_post_reports(uniq, partials_u, DIAG, out, stamp)
 
-    if people_seen:
-        console.print("\n[bold]PEOPLE FOUND THIS RUN:[/bold]")
-        _shown = set()
-        for _p in people_seen[:40]:
-            _sig = _p.get("author_url") or (_p.get("author") or "").lower()
-            if not _sig or _sig in _shown:
-                continue
-            _shown.add(_sig)
-            _link = _p.get("author_url") or "(profile link not found)"
-            console.print(f"  - {_p.get('author') or '(name not visible)'}"
-                          f"  |  {_link}  |  {_p.get('_people_status', 'unverified partial')}")
     if DIAG.get("stop_reason") == "requested_count_reached":
-        console.print(f"[green]Stopped: reached the requested {max_posts} fully VERIFIED"
-                      f" results after opening {inspected} candidates and {scrolls} scrolls.[/green]")
-    console.print(f"\n[green]Kept {len(uniq)} fully verified result(s)"
-                  f" ({DIAG['qualifying_people']} verified people via their profile page,"
-                  f" {len(uniq) - DIAG['qualifying_people']} opened posts) after opening"
-                  f" {inspected} candidates (safety limit {inspect_max}, wanted {max_posts}).[/green]")
+        console.print(f"[green]Stopped: reached the requested {max_posts} fully VERIFIED leads"
+                      f" after opening {inspected} candidates and {scrolls} scrolls.[/green]")
+    console.print(f"\n[green]Kept {len(uniq)} fully verified leads (opened posts + "
+                  f"verified author pages) after opening {inspected} candidates "
+                  f"(safety limit {inspect_max}, wanted {max_posts}).[/green]")
     if partials_u:
         console.print(f"[yellow]{len(partials_u)} unverified card-only/date-unverified partial(s)"
                       f" saved separately - they never count toward your requested number.[/yellow]")
@@ -2823,11 +2435,6 @@ def _print_diag():
         f"failed {d['see_more_failed']} / expanded {d['see_more_expanded']}",
         f"posts fully expanded: {d['posts_expanded']}   still truncated: {d['still_truncated']}",
         f"authors identified: {d.get('author_found', 0)}   dates extracted: {d.get('date_found', 0)}",
-        f"authors from card/post text: {d.get('authors_from_text', 0)}   approx dates: {d.get('approx_dates', 0)}",
-        f"time-control clicks: fired {d.get('time_click_fired', 0)} / opened {d.get('time_click_opened', 0)} / no-nav {d.get('time_click_no_nav', 0)} / no-control {d.get('time_click_no_control', 0)} / card-gone {d.get('time_click_card_gone', 0)} / fresh-sids {d.get('fresh_sids', 0)}",
-        f"in-page dialogs: detected {d.get('dialogs_detected', 0)} / opened-permalink {d.get('dialogs_opened_permalink', 0)} / text-only extract {d.get('dialogs_text_only', 0)}",
-        f"profile verify: attempted {d.get('profile_verify_attempted', 0)} / opened {d.get('profile_verify_opened', 0)} (limit {d.get('profile_verify_limit', 0)})",
-        f"notebook skips: {d.get('notebook_skips', 0)}   card expansions skipped: {d.get('card_expansions_skipped', 0)}   reels skipped: {d.get('reels_skipped', 0)}",
         f"VERIFIED keyword matches (opened posts): {d['keyword_matches']}"
         f"   (in text: {d.get('keyword_matches_text', 0)}, in URLs/destinations: {d.get('keyword_matches_url', 0)})",
         f"unverified preview matches (card-only partials): {d.get('unverified_keyword_matches', 0)}",
@@ -2836,6 +2443,10 @@ def _print_diag():
         f"cards without post permalink: {d.get('permalink_unknown', 0)}"
         f"   card-only partial results: {d.get('partial_results', 0)} (NEVER counted toward --max)",
         f"no-match rejects: {d['rejected_no_keyword_match']}",
+        f"notebook skips (already judged in earlier runs): {d.get('notebook_skips', 0)}"
+        f"   notebook size: {d.get('notebook_cards_total', '?')} cards",
+        f"author pages: verified {d.get('author_verified', 0)} / opened {d.get('author_page_opens', 0)}",
+        f"popups/dialogs auto-dismissed: {d.get('popups_dismissed', 0)}",
         f"rejected by filter -> date:{d['rejected_date']} country:{d['rejected_country']} "
         f"age:{d['rejected_age']} activity:{d['rejected_activity']}",
         f"FULLY QUALIFYING (verified) results returned: {d['qualifying_results']}",
@@ -2880,7 +2491,7 @@ async def scrape(args):
         console.print(f"[cyan]Searching:[/cyan] {url}")
         await page.goto(url, wait_until="domcontentloaded", timeout=60000)
         await dismiss_overlays(page)
-        await human_pause(3, 5)
+        await human_pause(2, 3)
 
         title = await page.title()
         console.print(f"[dim]page title: {title}[/dim]")
@@ -2904,7 +2515,7 @@ async def scrape(args):
             await page.wait_for_selector('div[role="main"] a[href]', timeout=15000)
         except Exception:
             pass
-        await human_pause(2, 4)
+        await human_pause(1.5, 2.5)
 
         # Stage 1: candidate cards (profile URL + card text + every href).
         card_map, scrolls, stagnant = {}, 0, 0
@@ -2931,7 +2542,7 @@ async def scrape(args):
             console.print(f"  found {len(card_map)} candidate cards (scroll {scrolls + 1})")
             before = len(card_map)
             await page.mouse.wheel(0, 3000)
-            await human_pause(2, 3.5)
+            await human_pause(1.2, 2.0)
             scrolls += 1
             stagnant = stagnant + 1 if len(card_map) == before else 0
 
@@ -3027,7 +2638,7 @@ async def scrape(args):
             rec["match_evidence"] = card["match_evidence"]
             if ok(rec):
                 results.append(rec)
-            await human_pause(1.5, 3.5)
+            await human_pause(1.0, 2.0)
         await browser.close()
 
     DIAG["qualifying_results"] = len(results)
@@ -3066,6 +2677,31 @@ async def scrape(args):
     return 2 if DIAG["search_incomplete"] else 0
 
 
+async def _verify_author_page(page, url):
+    """v17: open an author's profile/Page ONCE to prove the person/page is
+    real and reachable. This is NOT opening the post - keyword evidence
+    still comes from the card. Returns (visible_name, ok)."""
+    try:
+        await page.goto(url, wait_until="domcontentloaded", timeout=30000)
+        await page.wait_for_timeout(1200)
+        cur = (page.url or "").lower()
+        if any(b in cur for b in CHALLENGE_URL_BITS) or "/login" in cur:
+            return None, False
+        snap = await _page_snapshot(page)
+        if snap["restricted"] or snap["body_len"] < 200:
+            return None, False
+        try:
+            name = await page.evaluate(
+                "() => { const m = document.querySelector(\"[role='main'] h1\") "
+                "|| document.querySelector('h1');"
+                " return m ? (m.innerText || '').trim().split('\\n')[0].slice(0,120) : null; }")
+        except Exception:
+            name = None
+        return (name or None), True
+    except Exception:
+        return None, False
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd")
@@ -3075,11 +2711,6 @@ def main():
 
     l = sub.add_parser("login", help="save your FB session (run once)")
     l.add_argument("--cookies", help="Cookie-Editor export to import instead of manual login")
-
-    nbp = sub.add_parser("notebook",
-                         help="show what the bot already remembers (fb_notebook.sqlite)")
-    nbp.add_argument("--clear", action="store_true", help="delete the whole notebook")
-    nbp.add_argument("--limit", type=int, default=25, help="rows to list (default 25)")
 
     s = sub.add_parser("scrape", help="run a search")
     s.add_argument("--query", required=True)
@@ -3095,13 +2726,10 @@ def main():
     s.add_argument("--max-scrolls", type=int, default=25)
     s.add_argument("--out", default="./results")
     s.add_argument("--headless", action="store_true")
-    s.add_argument("--fresh-run", action="store_true",
-                   help="ignore the notebook for THIS run (re-check everything once)")
-    s.add_argument("--author-open-max", type=int, default=3,
-                   help="max author profile pages opened per run (default 3)")
 
     args = ap.parse_args()
     rc = 0
+    _keep_awake_on()
     try:
         if args.cmd == "doctor":
             asyncio.run(doctor())
@@ -3109,8 +2737,6 @@ def main():
             asyncio.run(verify_detailed())
         elif args.cmd == "login":
             asyncio.run(login(cookies_file=args.cookies))
-        elif args.cmd == "notebook":
-            rc = notebook_cmd(args) or 0
         elif args.cmd == "scrape":
             rc = asyncio.run(scrape(args)) or 0
         else:
@@ -3118,10 +2744,22 @@ def main():
     except KeyboardInterrupt:
         console.print("\n[yellow]Interrupted by user (Ctrl+C). Session files are safe.[/yellow]")
         rc = 130
+    finally:
+        _keep_awake_off()
     # Honest exit codes: 0 = complete, 2 = incomplete search (results were
     # still saved), 1 = unexpected crash, 130 = Ctrl+C.
-    sys.exit(rc)
+    # v17: os._exit skips the asyncio subprocess teardown that printed those
+    # scary "I/O operation on closed pipe" tracebacks after Ctrl+C - they
+    # were harmless noise, but nobody needs that after an interrupt.
+    try:
+        sys.stdout.flush()
+        sys.stderr.flush()
+    except Exception:
+        pass
+    os._exit(rc)
 
 
 if __name__ == "__main__":
     main()
+
+
